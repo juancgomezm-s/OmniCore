@@ -328,6 +328,17 @@ public sealed partial class OmniCliRuntime : IDisposable
 
     internal void ReportTurnFailureDiagnostic(ExplorerTurn.TurnResult result, Action<string> writeLine)
     {
+        if (result.ProviderFailure is { StatusCode: 429 } failure)
+        {
+            writeLine(Text(LocalizedText.Of("cli.runtime.provider.rate_limited")));
+            writeLine(failure.RetryAfterUtc is { } retryAt
+                ? Text(LocalizedText.Of("cli.runtime.provider.retry_at", "value", retryAt.ToUniversalTime().ToString("u", CultureInfo.InvariantCulture)))
+                : Text(LocalizedText.Of("cli.runtime.provider.retry_unknown")));
+            if (failure.RequestId is { } requestId)
+                writeLine(Text(LocalizedText.Of("cli.runtime.provider.request_id", "value", RedactSensitive(requestId))));
+            if (failure.ErrorType is { } errorType)
+                writeLine(Text(LocalizedText.Of("cli.runtime.provider.error_type", "value", RedactSensitive(errorType))));
+        }
         if (result.FailureDiagnostic is "cli.runtime.turn.no_final_answer" or "cli.runtime.turn.step_limit_without_answer"
             or "cli.runtime.turn.reasoning_only" or "cli.runtime.turn.empty_response"
             or "cli.runtime.turn.tools_in_final_answer" or "cli.runtime.turn.output_exhausted_without_answer")

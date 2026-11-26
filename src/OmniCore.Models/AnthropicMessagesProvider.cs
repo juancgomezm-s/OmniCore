@@ -103,6 +103,8 @@ public sealed class AnthropicMessagesProvider : IModelProvider, IReportsRateLimi
         string? body = null;
         try
         {
+            if (_descriptor.Auth.Kind == AuthKind.OAuth && _oauth is null)
+                throw new ModelProviderException("AuthenticationFailed", "The configured Claude account credential source is unavailable.");
             body = BuildBody(request, _options);
             // La credencial se resuelve antes de tocar la red: sin Bearer no hay request que mandar,
             // y fallar aqui es mas barato que un 401 ida y vuelta.
@@ -271,14 +273,26 @@ public sealed class AnthropicMessagesProvider : IModelProvider, IReportsRateLimi
             }
 
             var cache = request.Cache is { MaxBreakpoints: > 0 };
-            if (!string.IsNullOrEmpty(request.Instructions))
+            var systemText = new List<string>();
+            if (!string.IsNullOrWhiteSpace(request.Instructions)) systemText.Add(request.Instructions);
+            foreach (var message in request.Messages.Where(message => message.Role == MessageRole.System))
+            foreach (var block in message.Content)
+            {
+                if (block is not TextBlock text)
+                    throw new NotSupportedException("Anthropic system content must contain text blocks.");
+                if (!string.IsNullOrWhiteSpace(text.Text)) systemText.Add(text.Text);
+            }
+            if (systemText.Count > 0)
             {
                 w.WriteStartArray("system");
-                w.WriteStartObject();
-                w.WriteString("type", "text");
-                w.WriteString("text", wireNames.ToWireText(request.Instructions));
-                if (cache) WriteCacheControl(w);
-                w.WriteEndObject();
+                for (var index = 0; index < systemText.Count; index++)
+                {
+                    w.WriteStartObject();
+                    w.WriteString("type", "text");
+                    w.WriteString("text", wireNames.ToWireText(systemText[index]));
+                    if (cache && index == systemText.Count - 1) WriteCacheControl(w);
+                    w.WriteEndObject();
+                }
                 w.WriteEndArray();
             }
 

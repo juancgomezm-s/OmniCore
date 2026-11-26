@@ -16,6 +16,58 @@ public sealed class AnthropicMessagesProviderOAuthTests
     private const string BetaHeader = "oauth-2025-04-20";
 
     [Fact]
+    public void Minimal_hola_contract_can_be_compared_with_the_Pi_fixture_capture()
+    {
+        var input = Request("claude-sonnet-5-5");
+        var request = new ModelRequest(input.Model, input.Messages, "You are OmniCore.", [], ToolChoice.Auto(), null, null, null, null);
+        var body = AnthropicMessagesProvider.BuildBody(request, new AnthropicProviderOptions());
+        using var json = System.Text.Json.JsonDocument.Parse(body);
+        Assert.Equal("hola", json.RootElement.GetProperty("messages")[0].GetProperty("content")[0].GetProperty("text").GetString());
+        Assert.Equal("You are OmniCore.", json.RootElement.GetProperty("system")[0].GetProperty("text").GetString());
+        if (Environment.GetEnvironmentVariable("OMNICORE_WIRE_SNAPSHOT_DIR") is { Length: > 0 } output)
+        {
+            Directory.CreateDirectory(output);
+            File.WriteAllText(Path.Combine(output, "omnicore-hola.json"), body);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async System.Threading.Tasks.Task Hello_request_keeps_system_instructions_in_the_native_body(bool useOAuth)
+    {
+        var handler = new ScriptedHandler(_ => Sse(MinimalStream()));
+        var provider = CreateProvider(handler, auth: useOAuth ? AuthConfig.OAuth("fixture-account") : AuthConfig.ApiKey("fixture-key"),
+            secrets: new FixedSecrets("fixture-api-key"), oauth: useOAuth ? new FakeCredentialSource(Bearer()) : null);
+        var request = new ModelRequest(Request("claude-sonnet-5-5").Model,
+            [new(MessageRole.System, [new TextBlock("Keep the user's permissions."), new TextBlock("")]),
+             new(MessageRole.User, [new TextBlock("hola")])], "You are OmniCore.", [], ToolChoice.Auto(), null, null, new CacheHints(4, "automatic"), null);
+        await Collect(provider.StreamAsync(request, TestContext.Current.CancellationToken));
+        using var json = System.Text.Json.JsonDocument.Parse(Assert.Single(handler.Requests).Body);
+        var body = json.RootElement;
+        Assert.Equal("claude-sonnet-5-5", body.GetProperty("model").GetString());
+        Assert.Equal(2048, body.GetProperty("max_tokens").GetInt32());
+        Assert.Equal(new[] { "You are OmniCore.", "Keep the user's permissions." },
+            body.GetProperty("system").EnumerateArray().Select(block => block.GetProperty("text").GetString()).ToArray());
+        Assert.Single(body.GetProperty("system").EnumerateArray(), block => block.TryGetProperty("cache_control", out _));
+        var message = Assert.Single(body.GetProperty("messages").EnumerateArray());
+        Assert.Equal("user", message.GetProperty("role").GetString());
+        Assert.Equal("hola", message.GetProperty("content")[0].GetProperty("text").GetString());
+        Assert.False(body.TryGetProperty("tools", out _));
+        Assert.True(body.GetProperty("stream").GetBoolean());
+    }
+
+    [Fact]
+    public async System.Threading.Tasks.Task Missing_configured_account_source_fails_before_HTTP()
+    {
+        var handler = new ScriptedHandler(_ => Sse(MinimalStream()));
+        var provider = CreateProvider(handler, auth: AuthConfig.OAuth("missing-source"));
+        var failure = await Assert.ThrowsAsync<ModelProviderException>(() => Collect(provider.StreamAsync(Request(), TestContext.Current.CancellationToken)));
+        Assert.Equal("AuthenticationFailed", failure.Kind);
+        Assert.Empty(handler.Requests);
+    }
+
+    [Fact]
     public async System.Threading.Tasks.Task A_subscriber_request_carries_bearer_beta_and_protection()
     {
         var handler = new ScriptedHandler(_ => Sse(MinimalStream()));
