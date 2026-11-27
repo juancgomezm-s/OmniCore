@@ -22,8 +22,11 @@ for (const mode of ['api-key', 'oauth']) {
       const request = input instanceof Request ? input : new Request(input, init);
       if (new URL(request.url).host !== 'fixture.invalid' || ++captures !== 1) throw new Error('Unexpected request.');
       const headers = Object.fromEntries([...request.headers].filter(([name]) =>
-        ['anthropic-version', 'anthropic-beta', 'user-agent', 'x-app', 'content-type'].includes(name)));
-      const capture = {method: request.method, url: request.url, headers, body: JSON.parse(await request.text())};
+        ['accept', 'anthropic-version', 'anthropic-beta', 'anthropic-dangerous-direct-browser-access',
+          'x-anthropic-additional-protection', 'x-account-uuid', 'user-agent', 'x-app', 'content-type'].includes(name)));
+      const capture = {method: request.method, url: request.url, headers,
+        authentication: {bearer: request.headers.get('authorization')?.startsWith('Bearer ') ?? false,
+          apiKey: request.headers.has('x-api-key'), fixtureOnly: true}, body: JSON.parse(await request.text())};
       fs.writeFileSync(path.join(outputDirectory, `pi-${mode}.json`), JSON.stringify(capture, null, 2) + '\n', {flag: 'wx'});
       return new Response(JSON.stringify({type: 'error', error: {type: 'rate_limit_error', message: 'Error'}, request_id: 'req_fixture'}),
         {status: 429, headers: {'content-type': 'application/json', 'request-id': 'req_fixture'}});

@@ -15,6 +15,38 @@ public sealed class AnthropicMessagesProviderOAuthTests
 {
     private const string BetaHeader = "oauth-2025-04-20";
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async System.Threading.Tasks.Task Minimal_native_wire_capture_uses_fixture_credentials_and_preserves_OmniCore_identity(bool useOAuth)
+    {
+        var handler = new ScriptedHandler(_ => Sse(MinimalStream()));
+        var provider = CreateProvider(handler, auth: useOAuth ? AuthConfig.OAuth("fixture-account") : AuthConfig.ApiKey("fixture-key"),
+            secrets: new FixedSecrets("fixture-api-key"), oauth: useOAuth ? new FakeCredentialSource(Bearer()) : null,
+            options: new AnthropicProviderOptions { OAuthUserAgentTemplate = "omnicore/{version}", ClientVersion = "fixture" });
+        var input = Request("claude-sonnet-5-5");
+        var request = new ModelRequest(input.Model, input.Messages, "You are OmniCore.", [], ToolChoice.Auto(), null, null, null, null);
+        await Collect(provider.StreamAsync(request, TestContext.Current.CancellationToken));
+        var sent = Assert.Single(handler.Requests);
+        using var body = System.Text.Json.JsonDocument.Parse(sent.Body);
+        Assert.Equal(useOAuth, sent.Headers.ContainsKey("Authorization"));
+        Assert.Equal(!useOAuth, sent.Headers.ContainsKey("x-api-key"));
+        Assert.DoesNotContain("Claude Code", sent.Body);
+        Assert.False(sent.Headers.ContainsKey("x-app"));
+        if (useOAuth) Assert.Equal("omnicore/fixture", sent.Headers["User-Agent"]);
+        if (Environment.GetEnvironmentVariable("OMNICORE_WIRE_SNAPSHOT_DIR") is not { Length: > 0 } output) return;
+        var allowed = new HashSet<string>(["accept", "anthropic-version", "anthropic-beta",
+            "anthropic-dangerous-direct-browser-access", "x-anthropic-additional-protection", "x-account-uuid",
+            "user-agent", "x-app", "content-type"], StringComparer.OrdinalIgnoreCase);
+        var capture = new { method = "POST", url = sent.Url,
+            headers = sent.Headers.Where(pair => allowed.Contains(pair.Key)).ToDictionary(pair => pair.Key.ToLowerInvariant(), pair => pair.Value),
+            authentication = new { bearer = sent.Headers.ContainsKey("Authorization"), apiKey = sent.Headers.ContainsKey("x-api-key"), fixtureOnly = true },
+            body = body.RootElement };
+        Directory.CreateDirectory(output);
+        File.WriteAllText(Path.Combine(output, useOAuth ? "omnicore-oauth.json" : "omnicore-api-key.json"),
+            System.Text.Json.JsonSerializer.Serialize(capture, new System.Text.Json.JsonSerializerOptions { WriteIndented = true }));
+    }
+
     [Fact]
     public void Minimal_hola_contract_can_be_compared_with_the_Pi_fixture_capture()
     {
@@ -68,7 +100,7 @@ public sealed class AnthropicMessagesProviderOAuthTests
     }
 
     [Fact]
-    public async System.Threading.Tasks.Task A_subscriber_request_carries_bearer_beta_and_protection()
+    public async System.Threading.Tasks.Task A_subscriber_request_uses_the_beta_SDK_transport_without_client_specific_headers()
     {
         var handler = new ScriptedHandler(_ => Sse(MinimalStream()));
         var oauth = new FakeCredentialSource(new ClaudeOAuthBearer("at-live", "acc-1",
@@ -77,11 +109,14 @@ public sealed class AnthropicMessagesProviderOAuthTests
 
         await Collect(provider.StreamAsync(Request(), TestContext.Current.CancellationToken));
 
-        var headers = Assert.Single(handler.Requests).Headers;
+        var sent = Assert.Single(handler.Requests);
+        Assert.Equal("https://api.example.test/v1/messages?beta=true", sent.Url);
+        var headers = sent.Headers;
         Assert.Equal("Bearer at-live", headers["Authorization"]);
         Assert.Equal(BetaHeader, headers["anthropic-beta"]);
-        Assert.Equal("true", headers["x-anthropic-additional-protection"]);
-        Assert.Equal("acc-1", headers["x-account-uuid"]);
+        Assert.Equal("application/json", headers["Accept"]);
+        Assert.False(headers.ContainsKey("x-anthropic-additional-protection"));
+        Assert.False(headers.ContainsKey("x-account-uuid"));
         Assert.False(headers.ContainsKey("x-api-key"), "el camino de cuenta no manda API key");
     }
 
@@ -134,6 +169,34 @@ public sealed class AnthropicMessagesProviderOAuthTests
         Assert.Equal("Bearer at-old", handler.Requests[0].Headers["Authorization"]);
         Assert.Equal("Bearer at-new", handler.Requests[1].Headers["Authorization"]);
         Assert.Equal(1, oauth.ForceRefreshCalls);
+    }
+
+    [Fact]
+    public async System.Threading.Tasks.Task A_429_preserves_the_rejection_without_refreshing_credentials_or_changing_identity()
+    {
+        var handler = new ScriptedHandler(_ => new HttpResponseMessage(HttpStatusCode.TooManyRequests)
+        {
+            Content = new StringContent("{\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"Error\"}}", Encoding.UTF8, "application/json"),
+            Headers = { { "request-id", "req_fixture_429" } },
+        });
+        var oauth = new FakeCredentialSource(Bearer("fixture-current"), Bearer("fixture-refreshed"));
+        var provider = CreateProvider(handler, oauth: oauth, options: new AnthropicProviderOptions
+        {
+            OAuthUserAgentTemplate = "omnicore/{version}", ClientVersion = "fixture",
+            Resilience = new OpenAiProviderOptions { MaxRetries = 0 },
+        });
+        var failure = await Assert.ThrowsAsync<ModelProviderException>(() =>
+            Collect(provider.StreamAsync(Request(), TestContext.Current.CancellationToken)));
+        Assert.Equal(429, failure.StatusCode);
+        Assert.Equal("rate_limit_error", failure.ResponseDetails!.ErrorType);
+        Assert.Equal("req_fixture_429", failure.ResponseDetails.RequestId);
+        Assert.Null(failure.ResponseDetails.RetryAfterUtc);
+        Assert.Equal(1, oauth.GetCalls);
+        Assert.Equal(0, oauth.ForceRefreshCalls);
+        var sent = Assert.Single(handler.Requests);
+        Assert.Equal("Bearer fixture-current", sent.Headers["Authorization"]);
+        Assert.Equal("omnicore/fixture", sent.Headers["User-Agent"]);
+        Assert.DoesNotContain("Claude Code", sent.Body);
     }
 
     [Fact]
@@ -238,17 +301,20 @@ public sealed class AnthropicMessagesProviderOAuthTests
                 options: new AnthropicProviderOptions { OAuthBetaHeader = string.Empty })
             .StreamAsync(Request(), TestContext.Current.CancellationToken));
         Assert.False(Assert.Single(withoutBeta.Requests).Headers.ContainsKey("anthropic-beta"));
+        Assert.Equal("https://api.example.test/v1/messages", Assert.Single(withoutBeta.Requests).Url);
     }
 
     [Fact]
-    public async System.Threading.Tasks.Task Additional_protection_is_configurable()
+    public async System.Threading.Tasks.Task Client_specific_headers_require_explicit_options()
     {
-        var off = new ScriptedHandler(_ => Sse(MinimalStream()));
-        await Collect(CreateProvider(off,
+        var custom = new ScriptedHandler(_ => Sse(MinimalStream()));
+        await Collect(CreateProvider(custom,
                 oauth: new FakeCredentialSource(Bearer()),
-                options: new AnthropicProviderOptions { SendAdditionalProtection = false })
+                options: new AnthropicProviderOptions { SendAdditionalProtection = true, SendAccountUuidHeader = true })
             .StreamAsync(Request(), TestContext.Current.CancellationToken));
-        Assert.False(Assert.Single(off.Requests).Headers.ContainsKey("x-anthropic-additional-protection"));
+        var headers = Assert.Single(custom.Requests).Headers;
+        Assert.Equal("true", headers["x-anthropic-additional-protection"]);
+        Assert.Equal("acc-1", headers["x-account-uuid"]);
     }
 
     // ---- Ayudas ---------------------------------------------------------------------------
@@ -318,6 +384,8 @@ public sealed class AnthropicMessagesProviderOAuthTests
             // espacio, que es como lo ve el servidor; unir con coma inventaba un separador.
             var headers = request.Headers.ToDictionary(h => h.Key, h => string.Join(" ", h.Value),
                 StringComparer.OrdinalIgnoreCase);
+            if (request.Content is { } content)
+                foreach (var header in content.Headers) headers[header.Key] = string.Join(" ", header.Value);
             Requests.Add(new SentRequest(request.RequestUri!.ToString(), headers,
                 await request.Content!.ReadAsStringAsync(cancellationToken)));
             return _queue.TryDequeue(out var next)
