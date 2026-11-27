@@ -1,5 +1,10 @@
 # Anthropic OAuth nativo frente a Pi Main — 2026-11-27
 
+**Evidencia posterior:** la [comparación real de ambos clientes](anthropic-pi-live-comparison-20261127.md)
+con la misma credencial obtuvo **Pi HTTP 200 / `OK` frente a OmniCore HTTP 429**.
+Las limitaciones de ejecución de Pi indicadas abajo corresponden al ensayo
+anterior a esa comparación; no se presentan como el último resultado.
+
 ## Referencia exacta
 
 Se revisó `earendil-works/pi` Main en el commit
