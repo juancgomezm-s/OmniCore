@@ -50,8 +50,11 @@ public sealed partial class TuiWiringTests
         Assert.Equal(0, host.LoginCalls);
         Assert.False(File.Exists(Path.Combine(paths.ConfigDirectory, "providers.yaml")));
         Assert.True(EnterControl(fx, "claude-setup-provider").HasFocus);
-        EnterOnce(fx, () => EnterControl(fx, "claude-setup-advanced").HasFocus, "Enter avanza a opciones");
-        EnterOnce(fx, () => EnterControl(fx, "claude-setup-save").HasFocus, "Enter enfoca guardar sin abrir sesión ni escribir");
+        EnterOnce(fx, () => EnterControl(fx, "claude-setup-agent").HasFocus, "Enter avanza a identidad editable");
+        EnterOnce(fx, () => EnterControl(fx, "claude-setup-system").HasFocus, "Enter avanza al mensaje propio");
+        EnterOnce(fx, () => EnterControl(fx, "claude-setup-advanced").HasFocus, "Enter avanza al botón de opciones");
+        fx.InjectKey(new Key(KeyCode.Tab));
+        fx.Wait(() => EnterControl(fx, "claude-setup-save").HasFocus, "Tab enfoca guardar sin abrir sesión ni escribir");
         Assert.Equal(0, host.LoginCalls);
         EnterOnce(fx, () => host.LoginCalls == 1, "Guardar conecta configuración y login exactamente una vez");
         Assert.Equal("anthropic", host.LastProvider);
@@ -71,10 +74,9 @@ public sealed partial class TuiWiringTests
         ChoosePreferenceCategory(fx, "accounts_connections"); ClickId(fx, "preferences-claude-open");
         ClickId(fx, "claude-account-configure");
         fx.Invoke(() => EnterControl(fx, "claude-setup-advanced").SetFocus());
-        fx.InjectKey(new Key(KeyCode.Space));
-        fx.Wait(() => EnterControl(fx, "claude-setup-client").Visible, "Espacio despliega campos de conexión");
-        EnterOnce(fx, () => EnterControl(fx, "claude-setup-base").HasFocus, "Enter lleva al primer campo avanzado");
-        foreach (var id in new[] { "client", "agent", "system", "scopes", "authorize", "token", "profile", "roles" })
+        EnterOnce(fx, () => EnterControl(fx, "claude-setup-base").HasFocus && EnterControl(fx, "claude-setup-client").Visible,
+            "Enter despliega las opciones y enfoca el primer campo técnico");
+        foreach (var id in new[] { "client", "scopes", "authorize", "token", "profile", "roles" })
             EnterOnce(fx, () => EnterControl(fx, "claude-setup-" + id).HasFocus, "Enter avanza hasta " + id);
         EnterOnce(fx, () => EnterControl(fx, "claude-setup-save").HasFocus, "Enter al final enfoca Guardar");
         KeyWithEffect(fx, KeyCode.Esc, () => fx.App.Overlay?.Id == "claude-account-preferences", "Esc regresa a cuenta");
