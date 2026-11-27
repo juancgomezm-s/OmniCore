@@ -1,6 +1,7 @@
 # ADR-0011 — Mecanismo de conexión a proveedores de modelos
 
-- **Estado:** Aceptada — rev. 6 (2026-10-10); conexión por cuenta Anthropic definida por el plan `docs/validation/claude-oauth-plan-20261010.md`.
+- **Estado:** Aceptada — rev. 7 (2026-11-27); el login por cuenta Anthropic está construido, pero su inferencia OAuth nativa no está aceptada con la cuenta real ensayada.
+- **Rev. 7:** Pi Main es referencia de protocolo, no una declaración de identidad de OmniCore. La comparación controlada real acredita HTTP 200 con Pi y HTTP 429 al retirar o sustituir únicamente su primer bloque de sistema; conserva ambos controles originales. No se porta a OmniCore la identidad del cliente oficial para superar ese rechazo. Ver [aislamiento del 429](../validation/anthropic-oauth-isolation-20261127.md).
 - **Rev. 6:** flujo nativo conectado y probado en Windows; identidad declarada en configuración User, sin defaults; aceptación con cuenta real aún pendiente (acta de cierre).
 - **Rev. 5:** se retira el veto interno a OAuth de Anthropic (plan v2, identidad fija Claude Code).
 - **Rev. 2:** se alinea con ADR-0005 rev. 2 (familias provider-native en lugar de "dialectos" sobre OpenAI-compatible) y con ADR-0018 (`ISecretProvider`).
@@ -64,7 +65,7 @@ aliases:
 3. **Login por suscripción:**
    - **Anthropic (cuenta y API): dos caminos declarados, no excluyentes.**
      - **API key de Console** (`AuthKind.ApiKey`, `MeteredCurrency`): implementado y aceptado (bloque 1).
-     - **Cuenta/suscripción par OAuth nativo** (`AuthKind.OAuth`): diseñado en `docs/validation/claude-oauth-plan-20261010.md`. Mismo protocolo Claude Code. Identidad declarada por el usuario, sin defaults en Models (ADR-0039). Login/logout por CLI, inferencia por Bearer y estado medido en doctor/status line; cierre en `docs/validation/claude-oauth-closure-20261010.md`.
+     - **Cuenta/suscripción por OAuth nativo** (`AuthKind.OAuth`): diseñado en `docs/validation/claude-oauth-plan-20261010.md`. Messages nativo con Bearer; identidad declarada por el usuario, sin defaults en Models (ADR-0039). Login/logout y catálogo funcionan; la inferencia real sigue rechazada con HTTP 429 en la cuenta ensayada el 2026-11-27. El cierre histórico de fixtures en `docs/validation/claude-oauth-closure-20261010.md` no acredita aceptación real ni paridad de identidad con Pi.
    - **OpenAI (ChatGPT): requerimiento obligatorio, se implementa.** Ver §3.4.
    - **Regla general:** no se portan a código prompts de sistema ni betas internas de otro producto. La beta `oauth-2025-04-20` y el camino OAuth sí se implementan porque son protocolo público requerido para que el token funcione. La excepción de §3.4 (ChatGPT) sigue vigente con identificación honesta.
 4. **Login con suscripción de ChatGPT (obligatorio).**
@@ -283,7 +284,7 @@ Refina §9.2 para esta familia:
 
 #### 10.7 OAuth de suscripción: protocolo y plan de construcción
 
-La rev. 6 registra el flujo construido y su cierre. Protocolo verificado, citado en el plan. Identidad de cliente en configuración User; los valores de la tabla son referencias de protocolo.
+La rev. 6 registra el flujo construido y sus pruebas. La rev. 7 distingue ese estado de la aceptación real de generación, que sigue pendiente. La identidad de cliente se declara en configuración User; los valores de la tabla son referencias de protocolo, no una autorización de acceso por suscripción para cualquier aplicación ni una obligación de copiar la identidad de Pi.
 
 | Hecho | Valor |
 |---|---|

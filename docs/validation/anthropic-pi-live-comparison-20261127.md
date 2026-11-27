@@ -1,5 +1,10 @@
 # Comparación real de OAuth: Pi y OmniCore — 2026-11-27
 
+**Evidencia posterior:** el [aislamiento controlado](anthropic-oauth-isolation-20261127.md)
+reproduce 200 → 429 → 200 al retirar sólo el primer bloque de sistema de Pi,
+y también al sustituir su texto por una identidad propia de OmniCore. Las
+incertidumbres de este primer ensayo se precisan en ese informe posterior.
+
 ## Resultado
 
 Con la misma credencial OAuth vigente, modelo y consulta, **Pi respondió `OK`
