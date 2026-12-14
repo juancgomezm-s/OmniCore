@@ -78,3 +78,6 @@ imagen real, suite completa, Linux, empaquetado ni instalación con estos checks
 La instalación personal sigue en `0.1.1-rc.29+local.1ceeb772`; esta corrección
 se realizó sólo en el checkout autorizado, sin publicación, CI remota ni cambios
 en Main/M9 u otros productos.
+
+La instalación y publicación de rama solicitadas después de este diagnóstico
+se registran en [el acta de instalación local](chatgpt-vision-local-install-20261214.md).
