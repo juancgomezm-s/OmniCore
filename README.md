@@ -24,7 +24,7 @@ repositorio, Git, el SDK de .NET ni Rust. Actualmente la entrega publicada es pr
 **npm — alternativa si ya tienes Node.js 20+ con npm y el runtime .NET 10 x64:**
 
 ```powershell
-npm.cmd install --global --ignore-scripts https://github.com/juancgomezm-s/OmniCore/releases/download/v0.1.1-rc.26/omnicore-cli-0.1.1-rc.26-win-x64.tgz
+npm.cmd install --global --ignore-scripts https://github.com/juancgomezm-s/OmniCore/releases/download/v0.1.1-rc.30/omnicore-cli-0.1.1-rc.30-win-x64.tgz
 ```
 
 Después puedes abrir la aplicación con **`omni.cmd`**, en la misma terminal.
@@ -32,7 +32,7 @@ El instalador PowerShell verifica hashes y firmas de las dependencias, las
 attestations del paquete de OmniCore y guarda la carpeta del comando en el `PATH`
 del usuario para los siguientes inicios. La alternativa npm usa el archivo de una
 versión concreta y requiere las dependencias instaladas. Para elegir una versión o un destino en PowerShell, añade
-`-Version 0.1.1-rc.26` o `-Prefix 'C:\Mis aplicaciones\OmniCore'` al primer comando.
+`-Version 0.1.1-rc.30` o `-Prefix 'C:\Mis aplicaciones\OmniCore'` al primer comando.
 El canal estable se selecciona con `-Channel Stable` cuando haya una release estable publicada.
 
 **Para actualizar, sólo ejecuta:**
@@ -86,6 +86,16 @@ prioriza los gratuitos y resume contexto y costo de entrada/salida por millón d
 tokens. La administración del catálogo permite decidir cuáles aparecen al elegir.
 Puedes usar modelos locales, tu suscripción ChatGPT o proveedores API configurados.
 Disponibilidad, capacidades y cuotas dependen de cada ruta y cuenta.
+
+**Visión en ChatGPT:** al actualizar el catálogo, OmniCore conserva las modalidades
+anunciadas por tu cuenta y las aplica al perfil del modelo, a los adjuntos de
+imagen y a `media.read` cuando el arnés admite herramientas nativas. Luna se
+reconoce con texto e imágenes cuando así lo anuncia el servicio; la capacidad no
+se deduce del nombre del modelo. Una declaración explícita de `inputModalities`
+en tu configuración tiene prioridad. Tras actualizar desde una versión anterior,
+ejecuta `omni model refresh` antes de iniciar el siguiente turno.
+Ver imágenes no habilita su generación ni concede permisos adicionales.
+[Validación de la detección](docs/validation/chatgpt-vision-discovery-20261214.md).
 
 Para un motor local, abre **F4 → Motores locales**, añade su dirección y guarda.
 OmniCore consulta automáticamente la API de modelos del servidor y los incorpora
@@ -598,6 +608,13 @@ permite dar de alta una conexión OAuth desde una instalación vacía. Revisa la
 plantilla, guarda y completa la autenticación en el navegador. **Configurar cuenta**
 permite cambiar sus opciones sin iniciar sesión; Enter y Tab recorren el formulario.
 [Configuración de la cuenta Claude](docs/claude-account-configuration.md).
+
+El formulario permite editar juntos el **User-Agent** y el **mensaje de sistema
+del agente**, con foco inicial en el campo editable y navegación por Enter/Tab.
+El mensaje complementa las instrucciones del Host; no modifica los permisos.
+El diagnóstico de un rechazo HTTP incluye los datos públicos disponibles para
+distinguir su causa. La suscripción y el inicio de sesión no garantizan que el
+servicio acepte una integración OAuth externa; no se presenta el 429 como resuelto.
 
 **Descubrir modelos** también actualiza los controles de razonamiento que anuncia
 Anthropic para esa conexión. En **F3** o `/esfuerzo`, un modelo puede ofrecer

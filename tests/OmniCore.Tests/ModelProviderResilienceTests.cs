@@ -10,6 +10,43 @@ using OmniCore.Models;
 public sealed class ModelProviderResilienceTests
 {
     [Fact]
+    public async System.Threading.Tasks.Task Long_provider_cooldown_is_reported_without_early_retry_or_waiting_for_hours()
+    {
+        var now = DateTimeOffset.Parse("2026-11-26T12:00:00Z");
+        var response = new HttpResponseMessage(HttpStatusCode.TooManyRequests)
+        { Content = new StringContent("""{"error":{"type":"rate_limit_error","message":"Error"},"request_id":"req_body"}""") };
+        response.Headers.RetryAfter = new System.Net.Http.Headers.RetryConditionHeaderValue(TimeSpan.FromHours(1));
+        response.Headers.Add("request-id", "req_header");
+        response.Headers.Add("x-private-header", "do-not-copy");
+        var handler = new QueueHandler(_ => response);
+        var provider = CreateProvider(handler, new OpenAiProviderOptions
+        {
+            UtcNow = () => now, MaxRetries = 3, MaxRetryDelay = TimeSpan.FromSeconds(30),
+            DelayAsync = (_, _) => throw new InvalidOperationException("A long cooldown must return control."),
+        });
+        var error = await Assert.ThrowsAsync<ModelProviderException>(() => Collect(provider.StreamAsync(Request(), TestContext.Current.CancellationToken)));
+        Assert.Equal(1, handler.Count);
+        Assert.Equal("RateLimited", error.Kind);
+        Assert.Equal("req_header", error.ResponseDetails!.RequestId);
+        Assert.Equal("rate_limit_error", error.ResponseDetails.ErrorType);
+        Assert.Equal(now.AddHours(1), error.ResponseDetails.RetryAfterUtc);
+        Assert.DoesNotContain("do-not-copy", error.ResponseDetails.ToString());
+    }
+
+    [Theory]
+    [InlineData("{}")]
+    [InlineData("not-json")]
+    [InlineData("{\"request_id\":\"req_body\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"Error\"}}")]
+    public async System.Threading.Tasks.Task Rejected_request_preserves_metadata_without_inventing_a_quota_reset(string body)
+    {
+        var handler = new QueueHandler(_ => new(HttpStatusCode.TooManyRequests) { Content = new StringContent(body) });
+        var provider = CreateProvider(handler, new OpenAiProviderOptions { MaxRetries = 0 });
+        var error = await Assert.ThrowsAsync<ModelProviderException>(() => Collect(provider.StreamAsync(Request(), TestContext.Current.CancellationToken)));
+        Assert.Equal(429, error.ResponseDetails!.StatusCode);
+        Assert.Null(error.ResponseDetails.RetryAfterUtc);
+        Assert.Equal(body.Contains("req_body") ? "req_body" : null, error.ResponseDetails.RequestId);
+    }
+    [Fact]
     public async System.Threading.Tasks.Task Sse_streams_ordered_text_and_reassembles_split_tool_arguments()
     {
         var handler = new QueueHandler(_ => Sse("""

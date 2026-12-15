@@ -37,8 +37,11 @@ public sealed class AnthropicProviderOptions
     /// <summary>Versión que reemplaza <c>{version}</c> en <see cref="OAuthUserAgentTemplate"/>.</summary>
     public string ClientVersion { get; init; } = "0.0.0";
 
-    /// <summary>Cabecera de protección adicional que la Messages API acepta con Bearer.</summary>
-    public bool SendAdditionalProtection { get; init; } = true;
+    /// <summary>Optional client-specific header; not part of the Pi/public Messages transport contract.</summary>
+    public bool SendAdditionalProtection { get; init; }
+
+    /// <summary>Optional account routing header. The effective Bearer identifies the account by default.</summary>
+    public bool SendAccountUuidHeader { get; init; }
 }
 
 /// <summary>
@@ -103,6 +106,8 @@ public sealed class AnthropicMessagesProvider : IModelProvider, IReportsRateLimi
         string? body = null;
         try
         {
+            if (_descriptor.Auth.Kind == AuthKind.OAuth && _oauth is null)
+                throw new ModelProviderException("AuthenticationFailed", "The configured Claude account credential source is unavailable.");
             body = BuildBody(request, _options);
             // La credencial se resuelve antes de tocar la red: sin Bearer no hay request que mandar,
             // y fallar aqui es mas barato que un 401 ida y vuelta.
@@ -180,11 +185,15 @@ public sealed class AnthropicMessagesProvider : IModelProvider, IReportsRateLimi
     {
         var baseUrl = _descriptor.BaseUrl.TrimEnd('/');
         var url = baseUrl.EndsWith("/v1", StringComparison.Ordinal) ? baseUrl + "/messages" : baseUrl + "/v1/messages";
+        // The official SDK's beta Messages route (also used by Pi) qualifies the endpoint.
+        // Keep the stable API-key route and explicitly disabled beta route unchanged.
+        if (bearer is not null && !string.IsNullOrEmpty(_options.OAuthBetaHeader)) url += "?beta=true";
         var request = new HttpRequestMessage(HttpMethod.Post, url)
         {
             Content = new StringContent(body, Encoding.UTF8, "application/json"),
         };
         request.Headers.TryAddWithoutValidation("anthropic-version", _options.ApiVersion);
+        request.Headers.Accept.ParseAdd("application/json");
         if (bearer is not null)
         {
             // Camino de cuenta (ADR-0011 §3.3): Bearer + beta oauth, en vez de x-api-key. Las
@@ -200,7 +209,7 @@ public sealed class AnthropicMessagesProvider : IModelProvider, IReportsRateLimi
                 request.Headers.TryAddWithoutValidation("x-anthropic-additional-protection", "true");
             }
 
-            if (!string.IsNullOrEmpty(bearer.AccountUuid))
+            if (_options.SendAccountUuidHeader && !string.IsNullOrEmpty(bearer.AccountUuid))
             {
                 request.Headers.TryAddWithoutValidation("x-account-uuid", bearer.AccountUuid);
             }
@@ -271,14 +280,26 @@ public sealed class AnthropicMessagesProvider : IModelProvider, IReportsRateLimi
             }
 
             var cache = request.Cache is { MaxBreakpoints: > 0 };
-            if (!string.IsNullOrEmpty(request.Instructions))
+            var systemText = new List<string>();
+            if (!string.IsNullOrWhiteSpace(request.Instructions)) systemText.Add(request.Instructions);
+            foreach (var message in request.Messages.Where(message => message.Role == MessageRole.System))
+            foreach (var block in message.Content)
+            {
+                if (block is not TextBlock text)
+                    throw new NotSupportedException("Anthropic system content must contain text blocks.");
+                if (!string.IsNullOrWhiteSpace(text.Text)) systemText.Add(text.Text);
+            }
+            if (systemText.Count > 0)
             {
                 w.WriteStartArray("system");
-                w.WriteStartObject();
-                w.WriteString("type", "text");
-                w.WriteString("text", wireNames.ToWireText(request.Instructions));
-                if (cache) WriteCacheControl(w);
-                w.WriteEndObject();
+                for (var index = 0; index < systemText.Count; index++)
+                {
+                    w.WriteStartObject();
+                    w.WriteString("type", "text");
+                    w.WriteString("text", wireNames.ToWireText(systemText[index]));
+                    if (cache && index == systemText.Count - 1) WriteCacheControl(w);
+                    w.WriteEndObject();
+                }
                 w.WriteEndArray();
             }
 

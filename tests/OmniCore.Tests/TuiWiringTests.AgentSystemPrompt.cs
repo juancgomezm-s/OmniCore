@@ -32,7 +32,8 @@ public sealed partial class TuiWiringTests
                 ChoosePreferenceCategory(fx, "accounts_connections"); ClickId(fx, "preferences-claude-open");
             }
             ClickId(fx, "claude-account-configure");
-            ClickId(fx, "claude-setup-advanced");
+            Assert.True(EnterControl(fx, "claude-setup-agent").HasFocus);
+            Assert.True(EnterControl(fx, "claude-setup-system").Visible);
         }
         OpenEditor();
         var editor = (TextView)EnterControl(fx, "claude-setup-system");
@@ -42,12 +43,12 @@ public sealed partial class TuiWiringTests
         fx.Wait(() => editor.Text.ToString().Contains('\n'), "Shift+Enter inserta una línea");
         fx.Invoke(() => editor.Text = "Use a teaching role.\nRespond in Spanish.");
         fx.InjectKey(new Key(KeyCode.Tab));
-        fx.Wait(() => EnterControl(fx, "claude-setup-scopes").HasFocus, "Tab sale del editor");
+        fx.Wait(() => EnterControl(fx, "claude-setup-advanced").HasFocus, "Tab sale del editor hacia las opciones técnicas");
         fx.InjectKey(new Key(KeyCode.Tab | KeyCode.ShiftMask));
         fx.Wait(() => editor.HasFocus, "Shift+Tab regresa al editor");
         Assert.DoesNotContain('\t', editor.Text.ToString());
         ExportPreferenceFrame(fx, columns, rows, "agent-system-" + locale, ClaudeAccountSetupResources.Get(locale, "system"));
-        EnterOnce(fx, () => EnterControl(fx, "claude-setup-scopes").HasFocus, "Enter avanza sin guardar");
+        EnterOnce(fx, () => EnterControl(fx, "claude-setup-advanced").HasFocus, "Enter avanza sin guardar");
         Assert.Equal("", store.ReadConfiguration("anthropic", default).Draft.AgentSystemPrompt);
         ClickId(fx, "claude-setup-save");
         var saved = store.ReadConfiguration("anthropic", default);

@@ -105,7 +105,9 @@ public sealed class ConfigLoader
                         : chatGptReasoning?.ForModel(registry.Provider(m.Provider!), pair.Key)
                             ?? anthropicReasoning?.ForModel(registry.Provider(m.Provider!), pair.Key),
                     outputLimitConfigured: m.MaxOutput is not null,
-                    inputModalities: m.InputModalities ?? ["text"], outputModalities: m.OutputModalities ?? ["text"],
+                    inputModalities: m.InputModalities
+                        ?? chatGptReasoning?.ForModelInputModalities(registry.Provider(m.Provider!), pair.Key) ?? ["text"],
+                    outputModalities: m.OutputModalities ?? ["text"],
                     imageGenerationMaxCostUsd: m.ImageGenerationMaxCostUsd));
             }
         }

@@ -114,8 +114,9 @@ public sealed class ClaudeOAuthWiringTests : IDisposable
         var sent = Assert.Single(handler.Requests);
         Assert.Equal("Bearer at-wired", sent["Authorization"]);
         Assert.Equal("oauth-2025-04-20", sent["anthropic-beta"]);
-        Assert.Equal("true", sent["x-anthropic-additional-protection"]);
-        Assert.Equal("acc-wired", sent["x-account-uuid"]);
+        Assert.False(sent.ContainsKey("x-anthropic-additional-protection"));
+        Assert.False(sent.ContainsKey("x-account-uuid"));
+        Assert.Equal("application/json", sent["Accept"]);
         // El user-agent es el que declaro el usuario, con la version del producto rellenada.
         Assert.StartsWith("agent/", sent["User-Agent"], StringComparison.Ordinal);
         Assert.False(sent.ContainsKey("x-api-key"), "el camino de cuenta nunca manda API key");

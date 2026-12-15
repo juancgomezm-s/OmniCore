@@ -580,6 +580,7 @@ public sealed class ExplorerTurn
         public TurnId? TurnId { get; init; }
         /// <summary>Redacted local diagnostic when execution fails before producing a result.</summary>
         public string? FailureDiagnostic { get; init; }
+        public ProviderFailureDetails? ProviderFailure { get; init; }
         /// <summary>Episodio de estancamiento registrado al cerrar este Turn (ADR-0048), si lo hubo.</summary>
         public StallOutcome? Stall { get; init; }
         public string? FinalText { get; }
@@ -1113,7 +1114,7 @@ public sealed class ExplorerTurn
             var stall = exactTurn is { } finished ? ApplyStallWatchdog(sessionId, runId, laneId, finished) : null;
             return new TurnResult(result.FinalText, result.StopReason, result.Steps, result.Usage,
                 result.ToolCalls, result.ResponseArtifactId, result.PendingInteractionId)
-            { TurnId = exactTurn, FailureDiagnostic = result.FailureDiagnostic, Stall = stall };
+            { TurnId = exactTurn, FailureDiagnostic = result.FailureDiagnostic, ProviderFailure = result.ProviderFailure, Stall = stall };
         }
         finally { gate.Release(); }
     }
@@ -2786,6 +2787,7 @@ public sealed class ExplorerTurn
                 ex is OperationCanceledException ? StopReason.Cancelled : StopReason.Error,
                 steps, usage, allToolCalls.ToArray(), null)
             {
+                ProviderFailure = ex is ModelProviderException providerFailure ? providerFailure.ResponseDetails : null,
                 FailureDiagnostic = ex is LifecycleHookWithheldException hookWithheld
                     ? hookWithheld.Message
                     : ex is GenerationDeadlineExceededException deadline

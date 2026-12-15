@@ -6,7 +6,8 @@ using OmniCore.Domain;
 using OmniCore.Models;
 
 /// <summary>Replaceable account metadata, separate from the user's YAML and readable across a package rollback.</summary>
-internal sealed record ChatGptCatalogReasoning(string ProviderId, Dictionary<string, string[]> Levels)
+internal sealed record ChatGptCatalogReasoning(string ProviderId, Dictionary<string, string[]> Levels,
+    Dictionary<string, string[]>? InputModalities = null)
 {
     internal const string FileName = "chatgpt-catalog-reasoning.json";
     internal const string BaseUrl = "https://chatgpt.com/backend-api";
@@ -27,9 +28,24 @@ internal sealed record ChatGptCatalogReasoning(string ProviderId, Dictionary<str
     {
         var levels = catalog.Where(model => model.ReasoningEffortLevels is not null)
             .ToDictionary(model => model.Id, model => SupportedLevels(model.ReasoningEffortLevels!), StringComparer.Ordinal);
-        return levels.Count == 0 ? null : JsonSerializer.Serialize(new ChatGptCatalogReasoning(providerId, levels),
+        var modalities = catalog.Where(model => model.InputModalities is not null)
+            .ToDictionary(model => model.Id, model => SupportedModalities(model.InputModalities!), StringComparer.Ordinal);
+        return levels.Count == 0 && modalities.Count == 0 ? null
+            : JsonSerializer.Serialize(new ChatGptCatalogReasoning(providerId, levels, modalities.Count == 0 ? null : modalities),
             ChatGptCatalogReasoningJson.Default.ChatGptCatalogReasoning);
     }
+
+    internal IReadOnlyList<string>? ForModelInputModalities(ProviderDescriptor? provider, string modelId)
+    {
+        if (provider is not { Family: ProviderFamily.OpenAIResponses, Profile: "codex" }
+            || provider.Id != ProviderId || provider.BaseUrl.TrimEnd('/') != BaseUrl
+            || InputModalities is null || !InputModalities.TryGetValue(modelId, out var advertised) || advertised is null)
+            return null;
+        return SupportedModalities(advertised);
+    }
+
+    private static string[] SupportedModalities(IEnumerable<string> modalities) => modalities
+        .Where(modality => modality is "text" or "image").Distinct(StringComparer.Ordinal).ToArray();
 
     internal ReasoningCapability? ForModel(ProviderDescriptor? provider, string modelId)
     {

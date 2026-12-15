@@ -616,6 +616,8 @@ public sealed class ModelProviderException : InvalidOperationException
     private readonly string _detail;
     public string Kind { get; }
     public int? StatusCode { get; }
+    /// <summary>Allowlisted response metadata, never credentials or arbitrary headers.</summary>
+    public ProviderFailureDetails? ResponseDetails { get; internal set; }
 
     public ModelProviderException(string kind, string message, int? statusCode = null, Exception? innerException = null)
         : base("provider " + kind + ": " + message, innerException)
@@ -627,6 +629,9 @@ public sealed class ModelProviderException : InvalidOperationException
 
     public override string Message => "provider " + Kind + ": " + _detail;
 }
+
+public sealed record ProviderFailureDetails(string Kind, int StatusCode, string? ErrorType,
+    string? RequestId, DateTimeOffset? RetryAfterUtc);
 
 [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase, DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
 [JsonSerializable(typeof(ChatRequestDto))]

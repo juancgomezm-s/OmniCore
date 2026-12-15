@@ -100,18 +100,24 @@ internal sealed class ProviderResilience
                 if (response.IsSuccessStatusCode) return (response, http);
                 var status = (int)response.StatusCode;
                 var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-                if (isRetryableStatus(status) && attempt < _options.MaxRetries)
+                var retryAfter = RetryAfter(response);
+                // A long provider cooldown must not freeze an interactive turn, nor be
+                // shortened into an early retry. Return its deadline to the caller instead.
+                if (isRetryableStatus(status) && attempt < _options.MaxRetries
+                    && (retryAfter is null || retryAfter <= _options.MaxRetryDelay))
                 {
-                    var delay = ComputeDelay(attempt, RetryAfter(response));
+                    var delay = ComputeDelay(attempt, retryAfter);
                     response.Dispose();
                     http.Dispose();
                     await _options.DelayAsync(delay, cancellationToken).ConfigureAwait(false);
                     continue;
                 }
+                var failure = errorFromBody(status, body);
+                failure.ResponseDetails = ResponseDetails(failure.Kind, status, body, response, retryAfter);
                 response.Dispose();
                 http.Dispose();
                 MarkFailure();
-                throw errorFromBody(status, body);
+                throw failure;
             }
             catch (HttpRequestException ex)
             {
@@ -149,6 +155,41 @@ internal sealed class ProviderResilience
         var date = response.Headers.RetryAfter?.Date;
         return date is null ? null : date.Value - _options.UtcNow();
     }
+
+    private ProviderFailureDetails ResponseDetails(string kind, int status, string body,
+        HttpResponseMessage response, TimeSpan? retryAfter)
+    {
+        string? errorType = null;
+        string? bodyRequestId = null;
+        try
+        {
+            using var document = JsonDocument.Parse(body);
+            var root = document.RootElement;
+            if (root.ValueKind == JsonValueKind.Object)
+            {
+                if (root.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.Object
+                    && error.TryGetProperty("type", out var type) && type.ValueKind == JsonValueKind.String)
+                    errorType = Identifier(type.GetString());
+                if (root.TryGetProperty("request_id", out var request) && request.ValueKind == JsonValueKind.String)
+                    bodyRequestId = Identifier(request.GetString());
+            }
+        }
+        catch (JsonException) { }
+        var requestId = response.Headers.TryGetValues("request-id", out var values)
+            ? Identifier(values.FirstOrDefault()) : null;
+        if (requestId is null && response.Headers.TryGetValues("x-request-id", out values))
+            requestId = Identifier(values.FirstOrDefault());
+        DateTimeOffset? retryAt = null;
+        if (retryAfter is { } delay)
+        {
+            try { retryAt = _options.UtcNow().Add(delay < TimeSpan.Zero ? TimeSpan.Zero : delay); }
+            catch (ArgumentOutOfRangeException) { }
+        }
+        return new(kind, status, errorType, requestId ?? bodyRequestId, retryAt);
+    }
+
+    private static string? Identifier(string? value) => value is { Length: > 0 and <= 256 }
+        && value.All(character => char.IsAsciiLetterOrDigit(character) || character is '_' or '-' or '.') ? value : null;
 
     /// <summary>Error tipado a partir del body de error (formato <c>{"error":{"message":…}}</c>, común a las familias).</summary>
     public static ModelProviderException ErrorFromBody(int status, string body)

@@ -7,6 +7,29 @@ using OmniCore.Models;
 
 public sealed class ChatGptModelCatalogTests
 {
+    [Theory]
+    [InlineData("[\"text\",\"image\",\"image\"]", true)]
+    [InlineData("[\"text\"]", false)]
+    [InlineData("[]", false)]
+    [InlineData("null", false)]
+    [InlineData("true", false)]
+    [InlineData("[\"image\",42]", false)]
+    [InlineData("[\"audio\",\"video\"]", false)]
+    public void Parser_preserves_advertised_vision_without_guessing_from_a_frontier_model_name(string modalities, bool expectedVision)
+    {
+        using var json = JsonDocument.Parse("{\"models\":[{\"slug\":\"frontier-luna\",\"visibility\":\"list\",\"input_modalities\":" + modalities + "}]}");
+        var model = Assert.Single(ChatGptModelCatalog.Parse(json.RootElement));
+        Assert.Equal(expectedVision, model.InputModalities?.Contains("image") == true);
+        if (expectedVision) Assert.Equal(new[] { "text", "image" }, model.InputModalities);
+    }
+
+    [Fact]
+    public void Legacy_catalog_uses_the_documented_Codex_modality_default()
+    {
+        using var json = JsonDocument.Parse("""{"models":[{"slug":"arbitrary-model-id","visibility":"list"}]}""");
+        Assert.Equal(new[] { "text", "image" }, Assert.Single(ChatGptModelCatalog.Parse(json.RootElement)).InputModalities);
+    }
+
     [Fact]
     public void Parser_preserves_server_order_limits_and_excludes_hidden_models()
     {

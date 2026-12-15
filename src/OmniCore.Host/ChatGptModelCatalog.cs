@@ -7,7 +7,8 @@ using OmniCore.Models;
 
 /// <summary>Account-specific discovery, never an inference or a paid API-key fallback.</summary>
 public sealed record AvailableChatGptModel(string Id, string DisplayName, int? ContextWindow = null,
-    int? MaxOutputTokens = null, bool IsDefault = false, IReadOnlyList<string>? ReasoningEffortLevels = null);
+    int? MaxOutputTokens = null, bool IsDefault = false, IReadOnlyList<string>? ReasoningEffortLevels = null,
+    IReadOnlyList<string>? InputModalities = null);
 
 public sealed class ChatGptModelCatalog
 {
@@ -83,9 +84,22 @@ public sealed class ChatGptModelCatalog
             if (result.Any(m => m.Id == id)) continue;
             result.Add(new(id, new string((String(item, "display_name") ?? id).Where(c => !char.IsControl(c)).ToArray()), Integer(item, "context_window"),
                 Integer(item, "max_output_tokens"), item.TryGetProperty("is_default", out var d) && d.ValueKind == JsonValueKind.True,
-                ReadEffortLevels(item)));
+                ReadEffortLevels(item), ReadInputModalities(item)));
         }
         return result;
+    }
+
+    private static string[]? ReadInputModalities(JsonElement model)
+    {
+        // Codex ModelInfo defines text+image for legacy payloads that omit this
+        // field. This is protocol compatibility, never a guess from a model name.
+        // https://github.com/openai/codex/blob/main/codex-rs/protocol/src/openai_models.rs
+        if (!model.TryGetProperty("input_modalities", out var modalities)) return ["text", "image"];
+        if (modalities.ValueKind != JsonValueKind.Array) return null;
+        var values = modalities.EnumerateArray().ToArray();
+        if (values.Any(value => value.ValueKind != JsonValueKind.String)) return null;
+        return values.Select(value => value.GetString()).Where(value => value is "text" or "image")
+            .OfType<string>().Distinct(StringComparer.Ordinal).ToArray();
     }
 
     private static string[]? ReadEffortLevels(JsonElement model)
