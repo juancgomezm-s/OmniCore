@@ -75,6 +75,10 @@ no se modificaron Main, tags ni workflows, ni se solicitaron pruebas remotas.
 La release rc.30 y su disponibilidad mediante `omni update` están pendientes
 de esa aprobación y de construir/verificar/publicar el paquete firmado.
 
+El 2026-12-15 Juan autorizó expresamente esos pasos. La integración, firmas,
+publicación y actualización efectiva a rc.30 están registradas en
+[el acta de publicación](publication-rc30-20261215.md).
+
 ## Evidencia
 
 `%TEMP%/omni-publication-vision-20261214/` conserva `prepared.json`,
