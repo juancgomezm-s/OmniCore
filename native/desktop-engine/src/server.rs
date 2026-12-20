@@ -591,6 +591,9 @@ impl Server {
                     let mut action = json!({"window":window,"observation_id":find["observation_id"],
                         "element_index":find["matches"][0]["element_index"]});
                     action[property] = field[property].clone();
+                    if reused && method == "set_value" {
+                        action["form_selector"] = active.clone();
+                    }
                     let Err(error) = self.call(method, &action) else {
                         break;
                     };
@@ -1140,7 +1143,7 @@ impl Server {
                     json!({"hwnd":h,"identity":native::identity(&w)?,"element":element,"operation":method,
                         "value":p.get("value"),"option":p.get("option"),"allow_owned_popups":self.allow_owned_popups,
                         "observation_id":p["observation_id"],"refresh_expired":o.created.elapsed().as_secs_f64()>o.ttl,
-                        "retain_registry":retain}),
+                        "retain_registry":retain,"form_selector":p.get("form_selector").filter(|_| retain)}),
                 );
                 if !retain || result.is_err() {
                     self.invalidate(w["id"].as_str().unwrap());
@@ -1197,10 +1200,25 @@ impl Server {
         } else if r.get("params").is_some_and(|v| !v.is_object()) {
             Err(Error::new("INVALID_PARAMS", "params must be an object."))
         } else {
-            self.call(
-                r["method"].as_str().unwrap_or(""),
-                r.get("params").unwrap_or(&json!({})),
-            )
+            (|| {
+                let method = r["method"].as_str().unwrap_or("");
+                let mutates = matches!(
+                    method,
+                    "activate_window"
+                        | "click"
+                        | "scroll"
+                        | "drag"
+                        | "type_text"
+                        | "press_key"
+                        | "invoke"
+                        | "set_value"
+                        | "select_option"
+                );
+                let _input = (self.allow_input && mutates)
+                    .then(crate::user_input::Scope::enter)
+                    .transpose()?;
+                self.call(method, r.get("params").unwrap_or(&json!({})))
+            })()
         };
         match result {
             Ok(mut v) if r["method"] == "capabilities" => {

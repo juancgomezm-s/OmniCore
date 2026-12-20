@@ -87,7 +87,10 @@ Desde 0.7.24 las escrituras de un formulario comparten una observación, que se
 renueva tras seleccionar una opción, esperar una dependencia o encontrar un control
 distinto. Antes de cada escritura el motor vuelve a comprobar en vivo identidad,
 posición, estado y foco. Sólo se resuelve otra vez una referencia rechazada antes
-de actuar.
+de actuar. Desde 0.7.25, el motor vuelve a resolver selectivamente el nombre y
+el ámbito de las referencias reutilizadas antes de escribir. Si aparece un
+homónimo, renueva la observación y detiene la escritura ambigua. Las acciones
+individuales también observan el teclado y preservan la cancelación del banner.
 
 Durante `execute_form` el observador de entrada cancela con una tecla ajena. El
 ratón no cancela. Como Windows puede intercalar un movimiento ajeno entre el

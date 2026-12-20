@@ -3,7 +3,7 @@ name: desktop-control
 description: Controla aplicaciones Windows con accesibilidad, menús, teclado, ratón, formularios por lote y capturas si el modelo admite imágenes.
 ---
 
-# OmniDesktop Control 0.7.24
+# OmniDesktop Control 0.7.25
 
 Responde en el idioma del usuario y conserva las etiquetas de pantalla. Usa la
 herramienta `desktop.control` del Host; la skill se activa para tareas de
@@ -29,7 +29,8 @@ Llama con `{"operation":"<nombre>","arguments":{...}}`.
    Una espera opcional de 0–5000 ms comprueba la dependencia después de escribir.
    Comprueba `verified:true`, `verified_fields` y los valores finales. Si falla,
    lee `completed_field_actions`, `failed_field` y el estado real antes de
-   continuar. Comprueba por accesibilidad cualquier efecto incierto. No repitas
+   continuar. Un campo que se vuelve ambiguo detiene el lote antes de la escritura.
+   Comprueba por accesibilidad cualquier efecto incierto. No repitas
    automáticamente. Los formularios no confirman transacciones de negocio.
 3. Para una acción aislada, activa con `activate_window` y el objeto `window`;
    si se autorizó cambiar el foco, usa `fallback:"task_switcher"`. Si Windows

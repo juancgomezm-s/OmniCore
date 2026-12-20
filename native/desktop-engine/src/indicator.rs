@@ -550,34 +550,47 @@ unsafe fn refresh(ui: &mut Ui, target: Handle) {
 // The layered notice is click-through, including its cancel region. A
 // non-agent click on Cancel is consumed here; the agent's marked input still goes
 // directly to the underlying application. Escape remains available.
+/// The request's input observer may sit ahead of the banner's hook. Permit
+/// the physical cancel button even when the current action holds the pointer.
+pub(crate) fn physical_cancel_click(message: u32, x: i32, y: i32) -> bool {
+    if CANCEL_BUTTON.load(Ordering::SeqCst) == 0 {
+        return false;
+    }
+    if message == 0x202 && CANCEL_PRESS.swap(false, Ordering::SeqCst) {
+        return true;
+    }
+    if message != 0x201 || cancelled() {
+        return false;
+    }
+    unsafe {
+        let button = CANCEL_BUTTON.load(Ordering::SeqCst);
+        let mut rect = Rect::default();
+        if button != 0
+            && IsWindowVisible(button) != 0
+            && GetWindowRect(button, &mut rect) != 0
+            && x >= rect.left
+            && x < rect.right
+            && y >= rect.top
+            && y < rect.bottom
+        {
+            CANCEL_PRESS.store(true, Ordering::SeqCst);
+            PostMessageW(BANNER.load(Ordering::SeqCst), CANCEL_CLICK, 0, 0);
+            return true;
+        }
+    }
+    false
+}
 unsafe extern "system" fn cancel_mouse_hook(code: i32, wparam: usize, lparam: isize) -> isize {
     unsafe {
         if code >= 0 && lparam != 0 {
             let event = &*(lparam as *const MouseHook);
             let cookie = crate::user_input::cookie();
-            // Remote-input paths may narrow dwExtraInfo or remove its
-            // tag. Never consume a Windows-injected event in the notice.
-            if event.flags & 1 == 0 && event.extra != cookie && event.extra as u32 != cookie as u32
+            if event.flags & 1 == 0
+                && event.extra != cookie
+                && event.extra as u32 != cookie as u32
+                && physical_cancel_click(wparam as u32, event.point.x, event.point.y)
             {
-                if wparam == 0x202 && CANCEL_PRESS.swap(false, Ordering::SeqCst) {
-                    return 1;
-                }
-                if wparam == 0x201 && !cancelled() {
-                    let button = CANCEL_BUTTON.load(Ordering::SeqCst);
-                    let mut rect = Rect::default();
-                    if button != 0
-                        && IsWindowVisible(button) != 0
-                        && GetWindowRect(button, &mut rect) != 0
-                        && event.point.x >= rect.left
-                        && event.point.x < rect.right
-                        && event.point.y >= rect.top
-                        && event.point.y < rect.bottom
-                    {
-                        CANCEL_PRESS.store(true, Ordering::SeqCst);
-                        PostMessageW(BANNER.load(Ordering::SeqCst), CANCEL_CLICK, 0, 0);
-                        return 1;
-                    }
-                }
+                return 1;
             }
         }
         CallNextHookEx(0, code, wparam, lparam)

@@ -702,6 +702,185 @@ fn not_started(code: &str, message: &str, mut context: Value) -> Error {
     Error::new(code, message).context(context)
 }
 
+/// A retained form observation proves the identity of a control, but not that
+/// its selector is still unique. Read only the properties needed for matching;
+/// a provider failure forces a fresh observation before any write.
+fn unique_form_selector(
+    automation: &IUIAutomation,
+    root: &IUIAutomationElement,
+    walker: &IUIAutomationTreeWalker,
+    target: &IUIAutomationElement,
+    selector: &Value,
+    pid: i32,
+) -> Option<bool> {
+    const TYPES: [&str; 41] = [
+        "Button",
+        "Calendar",
+        "CheckBox",
+        "ComboBox",
+        "Edit",
+        "Hyperlink",
+        "Image",
+        "ListItem",
+        "List",
+        "Menu",
+        "MenuBar",
+        "MenuItem",
+        "ProgressBar",
+        "RadioButton",
+        "ScrollBar",
+        "Slider",
+        "Spinner",
+        "StatusBar",
+        "Tab",
+        "TabItem",
+        "Text",
+        "ToolBar",
+        "ToolTip",
+        "Tree",
+        "TreeItem",
+        "Custom",
+        "Group",
+        "Thumb",
+        "DataGrid",
+        "DataItem",
+        "Document",
+        "SplitButton",
+        "Window",
+        "Pane",
+        "Header",
+        "HeaderItem",
+        "Table",
+        "TitleBar",
+        "Separator",
+        "SemanticZoom",
+        "AppBar",
+    ];
+    let type_id = |kind: &str| {
+        TYPES
+            .iter()
+            .position(|t| t.eq_ignore_ascii_case(kind))
+            .map(|i| 50000 + i as i32)
+    };
+    let label = selector["name"].as_str()?.trim().to_lowercase();
+    unsafe {
+        let view = automation.ControlViewCondition().ok()?;
+        let condition = if let Some(kind) = selector["control_type"].as_str() {
+            let value = windows::Win32::System::Variant::VARIANT::from(type_id(kind)?);
+            let filter = automation
+                .CreatePropertyCondition(UIA_ControlTypePropertyId, &value)
+                .ok()?;
+            automation.CreateAndCondition(&view, &filter).ok()?
+        } else {
+            view.clone()
+        };
+        // Let UIA filter by the label before collecting properties. A
+        // substring condition covers leading/trailing whitespace as well;
+        // the final comparison below still requires the exact normalized name.
+        // Older or incompatible providers fall back to the complete typed search.
+        let label_value = windows::Win32::System::Variant::VARIANT::from(
+            windows::core::BSTR::from(selector["name"].as_str()?.trim()),
+        );
+        let name_condition = automation
+            .CreatePropertyConditionEx(
+                UIA_NamePropertyId,
+                &label_value,
+                PropertyConditionFlags(
+                    PropertyConditionFlags_IgnoreCase.0 | PropertyConditionFlags_MatchSubstring.0,
+                ),
+            )
+            .and_then(|filter| automation.CreateAndCondition(&condition, &filter))
+            .ok();
+        let cache = automation.CreateCacheRequest().ok()?;
+        for property in [
+            UIA_NamePropertyId,
+            UIA_ProcessIdPropertyId,
+            UIA_IsPasswordPropertyId,
+            UIA_IsOffscreenPropertyId,
+            UIA_IsEnabledPropertyId,
+        ] {
+            cache.AddProperty(property).ok()?;
+        }
+        cache.SetTreeScope(TreeScope_Element).ok()?;
+        cache.SetTreeFilter(&view).ok()?;
+        let candidates = name_condition
+            .as_ref()
+            .and_then(|filter| {
+                root.FindAllBuildCache(TreeScope_Subtree, filter, &cache)
+                    .ok()
+            })
+            .or_else(|| {
+                root.FindAllBuildCache(TreeScope_Subtree, &condition, &cache)
+                    .ok()
+            })?;
+        let count = candidates.Length().ok()?;
+        if !(0..=2000).contains(&count) {
+            return None;
+        }
+        let mut found = false;
+        for i in 0..count {
+            let candidate = candidates.GetElement(i).ok()?;
+            if candidate.CachedProcessId().ok()? != pid
+                || candidate.CachedIsPassword().ok()?.as_bool()
+                || candidate.CachedIsOffscreen().ok()?.as_bool()
+                || candidate
+                    .CachedName()
+                    .ok()?
+                    .to_string()
+                    .trim()
+                    .to_lowercase()
+                    != label
+            {
+                continue;
+            }
+            if let Some(enabled) = selector["enabled"].as_bool() {
+                if candidate.CachedIsEnabled().ok()?.as_bool() != enabled {
+                    continue;
+                }
+            }
+            if let Some(scope) = selector.get("within") {
+                let within = scope["name"].as_str()?.trim().to_lowercase();
+                let scope_type = scope["control_type"].as_str().map(type_id);
+                let mut parent = candidate.clone();
+                let mut inside = false;
+                for _ in 0..16 {
+                    if automation.CompareElements(&parent, root).ok()?.as_bool() {
+                        break;
+                    }
+                    parent = walker.GetParentElement(&parent).ok()?;
+                    if parent.CurrentProcessId().ok()? != pid {
+                        break;
+                    }
+                    if !parent.CurrentIsPassword().ok()?.as_bool()
+                        && parent.CurrentName().ok()?.to_string().trim().to_lowercase() == within
+                        && match scope_type {
+                            None => true,
+                            Some(Some(kind)) => parent.CurrentControlType().ok()?.0 == kind,
+                            Some(None) => false,
+                        }
+                    {
+                        inside = true;
+                        break;
+                    }
+                }
+                if !inside {
+                    continue;
+                }
+            }
+            if found
+                || !automation
+                    .CompareElements(&candidate, target)
+                    .ok()?
+                    .as_bool()
+            {
+                return Some(false);
+            }
+            found = true;
+        }
+        Some(found)
+    }
+}
+
 fn act(data: &Value, context: &mut Context, registry: Option<&Registry>) -> Result<Value> {
     use std::time::{Duration, Instant};
     use windows::core::BSTR;
@@ -751,7 +930,7 @@ fn act(data: &Value, context: &mut Context, registry: Option<&Registry>) -> Resu
         // search, before sending any input.
         let cached =
             registry.and_then(|registry| registered_element(registry, data, &root, &walker, a, h));
-        let mut stack = vec![(root, 0usize)];
+        let mut stack = vec![(root.clone(), 0usize)];
         if let Some(element) = cached {
             context.registry_hit = true;
             stack.push((element, 16usize));
@@ -941,6 +1120,24 @@ fn act(data: &Value, context: &mut Context, registry: Option<&Registry>) -> Resu
                                 "El valor del elemento es de sólo lectura.",
                             ));
                         }
+                        if let Some(selector) = data.get("form_selector").filter(|v| v.is_object())
+                        {
+                            if unique_form_selector(
+                                a,
+                                &root,
+                                &walker,
+                                &element,
+                                selector,
+                                native::pid(h) as i32,
+                            ) != Some(true)
+                            {
+                                return Err(not_started(
+                                    "ELEMENT_CHANGED",
+                                    "El campo del formulario cambió o dejó de ser único.",
+                                    json!({}),
+                                ));
+                            }
+                        }
                         validate()?;
                         if Instant::now() >= deadline {
                             return Err(Error::new(
@@ -963,7 +1160,15 @@ fn act(data: &Value, context: &mut Context, registry: Option<&Registry>) -> Resu
                                 Error::new("INVALID_PARAMS", "option requiere una etiqueta exacta.")
                             })?;
                         let guarded = || {
-                            validate()?;
+                            // The selection may already have expanded or scrolled a list.
+                            // Do not advertise that replay is safe after entering it.
+                            validate().map_err(|error| {
+                                let mut value = error.value();
+                                if let Some(context) = value["context"].as_object_mut() {
+                                    context.remove("action_started");
+                                }
+                                Error::from_value(&value)
+                            })?;
                             if Instant::now() >= deadline {
                                 return Err(Error::new(
                                     "UIA_TIMEOUT",

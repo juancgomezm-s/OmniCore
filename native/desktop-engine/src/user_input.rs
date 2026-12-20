@@ -182,6 +182,12 @@ unsafe extern "system" fn mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
         let at = (event.pt.x, event.pt.y);
         let own = own(event.dwExtraInfo);
         let ours = accessibility(event.dwExtraInfo, event.flags & INJECTED_MOUSE != 0);
+        if !own
+            && event.flags & INJECTED_MOUSE == 0
+            && crate::indicator::physical_cancel_click(w.0 as u32, at.0, at.1)
+        {
+            return LRESULT(1);
+        }
         if !ours
             && pointer_event(w.0 as u32, at, event.mouseData, own, unsafe {
                 GetTickCount64()
@@ -273,7 +279,9 @@ fn acquire() -> Result<()> {
             observer.users += 1;
             return Ok(());
         }
-        *slot = None;
+        return Err(unavailable(
+            "El observador anterior todavía no se ha liberado.",
+        ));
     }
     *slot = Some(start().map_err(|reason| {
         unavailable("No fue posible observar la intervención humana.")
@@ -398,7 +406,8 @@ pub(crate) fn discarded() -> u64 {
 /// Somebody clicked since this guarded request began or last asked, perhaps on
 /// another window.
 pub fn take_click() -> bool {
-    guarded() && PRESSED.replace(PRESSES.load(SeqCst)) != PRESSES.load(SeqCst)
+    let current = PRESSES.load(SeqCst);
+    guarded() && PRESSED.replace(current) != current
 }
 
 /// True while this thread's request is protected by the observer.
