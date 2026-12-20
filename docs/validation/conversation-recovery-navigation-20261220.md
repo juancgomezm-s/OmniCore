@@ -94,6 +94,10 @@ publicó una nueva release ni está incluido todavía en el paquete de
 `omni update`. La versión local con `+` conserva el tratamiento de desarrollo
 del updater de arranque.
 
+Publicación posterior autorizada el mismo día: la integración en Main y la rc.32
+disponible mediante `omni update` se registran en
+[el acta de publicación](publication-rc32-20261220.md).
+
 ## Evidencia
 
 `%TEMP%/omni-conversation-recovery-20261220/`: builds, `tests.log`,
