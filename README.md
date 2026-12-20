@@ -366,8 +366,8 @@ Disponibilidad y cuotas dependen de la cuenta y del proveedor en el momento de l
 
 La skill `desktop-control` se carga automáticamente al pedir una prueba o control
 de una ventana y libera su selección automática al terminar. Captura WGC/PrintWindow,
-UI Automation, teclado y ratón usan el núcleo Rust incluido con OmniCore. La cortina
-morada y el botón Cancelar/Escape indican actividad y detienen el turno; la skill
+UI Automation, teclado y ratón usan el núcleo Rust incluido con OmniCore. El marco
+morado y el aviso superior con Cancelar/Escape indican actividad y detienen el turno; la skill
 conserva los permisos existentes. Las capturas contienen sólo la ventana elegida.
 
 Puedes invocarla con `/skill-desktop-control`. Los modelos de solo texto pueden
@@ -377,7 +377,11 @@ entrada de imágenes y herramientas nativas en la ruta seleccionada. En un model
 configurado manualmente, declara `inputModalities: [text, image]` en `models.yaml`
 si el servidor confirma que acepta imágenes.
 
-En la versión 0.7.22, `execute_form` permite completar y verificar hasta 48 campos
+En 0.7.23 el aviso de actividad se mantiene al frente y el marco de 10 píxeles
+lógicos escala con el DPI. La entrada del agente atraviesa el aviso y el usuario
+conserva Cancelar y Escape.
+
+Desde la versión 0.7.22, `execute_form` permite completar y verificar hasta 48 campos
 en una llamada, con esperas condicionadas y UIA persistente incremental. `find` acota la búsqueda de un campo al grupo del
 formulario y puede esperar a que el campo se habilite. `select_option` busca la
 etiqueta exacta dentro de la lista observada. Las rutas con visión también pueden

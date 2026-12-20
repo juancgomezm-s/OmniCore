@@ -38,17 +38,18 @@ delegadas. Las cargas manuales `/skills load desktop-control BuiltIn` siguen
 disponibles como selección persistente; `/skills release desktop-control BuiltIn`
 las retira. La activación automática conserva permisos, presupuestos y supresiones.
 
-Mientras el helper está activo muestra una cortina morada al 6,3 % de opacidad,
-con bordes suavizados, que deja pasar el ratón y no toma el foco. El aviso
-superior indica la ventana objetivo y ofrece «Cancelar (Esc)». Cancelar detiene
+Mientras el helper está activo muestra un marco morado de 10 píxeles lógicos,
+escalado según DPI alrededor de la ventana seleccionada. El aviso superior de
+OmniDesktop permanece por encima de la aplicación, deja pasar la entrada del
+agente y ofrece «Cancelar (Esc)» al usuario. Cancelar detiene
 también la espera del modelo en ese turno y descarga su selección automática;
 una selección manual permanece disponible para otro turno. Las entradas propias
 retenidas se liberan antes de avisar al Host. Escape queda reservado al usuario.
-La cortina cubre el escritorio virtual; no aplica desenfoque al contenido.
+El marco mantiene libre el interior de la ventana.
 
 Las imágenes son exclusivamente de una ventana de aplicación seleccionada:
 escritorio, barra de tareas y ventanas del propio helper se rechazan. PrintWindow
-no incluye la cortina ni el aviso; ambos también solicitan exclusión de captura
+no incluye el marco ni el aviso; ambos también solicitan exclusión de captura
 de Windows. El indicador desaparece al cancelar o cerrar el helper. La prueba
 `python native/desktop-control/tests/verify_indicator.py <directorio-resultados>`
 comprueba el indicador y su cancelación sin enviar Escape a otras aplicaciones.

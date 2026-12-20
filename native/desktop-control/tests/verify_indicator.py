@@ -19,6 +19,13 @@ sig('PostMessageW',[W.HWND,W.UINT,W.WPARAM,W.LPARAM],W.BOOL)
 sig('GetLayeredWindowAttributes',[W.HWND,C.POINTER(W.DWORD),C.POINTER(C.c_ubyte),C.POINTER(W.DWORD)],W.BOOL)
 sig('GetWindowDisplayAffinity',[W.HWND,C.POINTER(W.DWORD)],W.BOOL)
 sig('GetForegroundWindow',[],W.HWND);sig('GetDesktopWindow',[],W.HWND)
+sig('GetWindowLongPtrW',[W.HWND,C.c_int],C.c_ssize_t)
+sig('GetWindowRect',[W.HWND,C.POINTER(W.RECT)],W.BOOL)
+sig('GetWindowRgn',[W.HWND,W.HRGN],C.c_int)
+G=C.WinDLL('gdi32',use_last_error=True)
+G.CreateRectRgn.argtypes=[C.c_int]*4;G.CreateRectRgn.restype=W.HRGN
+G.PtInRegion.argtypes=[W.HRGN,C.c_int,C.c_int];G.PtInRegion.restype=W.BOOL
+G.DeleteObject.argtypes=[W.HGDIOBJ];G.DeleteObject.restype=W.BOOL
 def wait(fn,seconds=8):
     end=time.monotonic()+seconds
     while time.monotonic()<end:
@@ -70,7 +77,18 @@ for mode in ['button','escape_message']:
         assert foreground not in c.handles,'Indicator stole focus'
         color=W.DWORD();alpha=C.c_ubyte();flags=W.DWORD()
         assert U.GetLayeredWindowAttributes(c.curtain,C.byref(color),C.byref(alpha),C.byref(flags))
-        assert alpha.value==16
+        assert alpha.value==230
+        for hwnd in c.handles:
+            style=U.GetWindowLongPtrW(hwnd,-20)
+            # TOPMOST, NOACTIVATE, TRANSPARENT and LAYERED.
+            assert (style & 0x08080028)==0x08080028,hex(style)
+        region=G.CreateRectRgn(0,0,0,0)
+        try:
+            assert U.GetWindowRgn(c.curtain,region)>0
+            rect=W.RECT();assert U.GetWindowRect(c.curtain,C.byref(rect))
+            assert G.PtInRegion(region,1,1)
+            assert not G.PtInRegion(region,(rect.right-rect.left)//2,(rect.bottom-rect.top)//2)
+        finally:G.DeleteObject(region)
         affinity=W.DWORD();assert U.GetWindowDisplayAffinity(c.curtain,C.byref(affinity));assert affinity.value==0x11
         listing=c.call('list_windows');assert listing['ok'];assert not any(w['pid']==c.p.pid for w in listing['result'])
         denied=c.call('get_window_state',{'id':hex(U.GetDesktopWindow())})
@@ -85,7 +103,8 @@ for mode in ['button','escape_message']:
         denied=c.call('capabilities');assert denied['error']['code']=='CANCELLED'
         report['checks'][mode+'_cancel']={'latched':True,'latency_seconds':round(time.monotonic()-began,3)}
     finally:c.close()
-report['checks'].update(indicator_does_not_take_focus=True,alpha_16_of_255=True,excluded_from_capture=True,
+report['checks'].update(indicator_does_not_take_focus=True,frame_alpha_230_of_255=True,topmost_click_through_styles=True,
+    frame_interior_uncovered=True,excluded_from_capture=True,
     desktop_and_own_overlay_capture_rejected=True,own_overlay_absent_from_discovery=True,windows_removed_on_eof=True)
 # Cancel a blocked PrintWindow worker and verify the UI remains responsive.
 state=ROOT/'fixture-state.json';command=ROOT/'fixture-command.json';ack=Path(str(command)+'.ack')
