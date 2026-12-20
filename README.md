@@ -377,7 +377,8 @@ entrada de imágenes y herramientas nativas en la ruta seleccionada. En un model
 configurado manualmente, declara `inputModalities: [text, image]` en `models.yaml`
 si el servidor confirma que acepta imágenes.
 
-Desde la versión 0.7.15, `find` acota la búsqueda de un campo al grupo del
+En la versión 0.7.22, `execute_form` permite completar y verificar hasta 48 campos
+en una llamada, con esperas condicionadas y UIA persistente incremental. `find` acota la búsqueda de un campo al grupo del
 formulario y puede esperar a que el campo se habilite. `select_option` busca la
 etiqueta exacta dentro de la lista observada. Las rutas con visión también pueden
 recibir un recorte en píxeles físicos de la ventana, a resolución original o reducida.

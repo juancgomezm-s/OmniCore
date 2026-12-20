@@ -154,6 +154,7 @@ pub fn cancelled() -> bool {
     CANCELLED.load(Ordering::SeqCst)
 }
 pub fn check() -> Result<()> {
+    crate::operation::check()?;
     if cancelled() {
         Err(Error::new(
             "CANCELLED",

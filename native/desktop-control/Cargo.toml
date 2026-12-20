@@ -1,6 +1,6 @@
 [package]
 name = "omnicore-desktop"
-version = "0.7.15"
+version = "0.7.22"
 edition = "2024"
 license = "MIT"
 

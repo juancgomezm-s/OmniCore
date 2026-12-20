@@ -1,5 +1,1 @@
-Use the desktop-control workflow in the accompanying SKILL.md. The Host loads this
-skill automatically for a human desktop task and releases its automatic selection
-after the task's turn settles. Selection grants no permissions. The tool description
-tells you whether the current model route can receive screenshots. For a text-only
-route, use accessibility and menu metadata.
+Usa el flujo de desktop-control de SKILL.md. El Host activa la skill para tareas de escritorio solicitadas por el usuario y la libera al finalizar el turno. La selección no concede permisos. La descripción de la herramienta indica si la ruta admite capturas; en modo texto usa accesibilidad y menús. Prefiere execute_form para formularios conocidos.

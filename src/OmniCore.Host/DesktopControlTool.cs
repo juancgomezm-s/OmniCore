@@ -47,10 +47,10 @@ internal sealed class DesktopControlTool(DesktopSkillGate gate, Action? cancelDe
 {
     internal const string Id = "desktop.control";
     private const string Schema = """
-        {"type":"object","properties":{"operation":{"type":"string","enum":["capabilities","list_windows","get_window","activate_window","get_window_state","click","scroll","drag","type_text","press_key","invoke","set_value","select_option"]},"arguments":{"type":"object"}},"required":["operation","arguments"],"additionalProperties":false}
+        {"type":"object","properties":{"operation":{"type":"string","enum":["capabilities","list_windows","get_window","activate_window","get_window_state","click","scroll","drag","type_text","press_key","invoke","set_value","select_option","execute_form"]},"arguments":{"type":"object"}},"required":["operation","arguments"],"additionalProperties":false}
         """;
     private static readonly HashSet<string> Observations = ["capabilities", "list_windows", "get_window", "get_window_state"];
-    private static readonly HashSet<string> Operations = [.. Observations, "activate_window", "click", "scroll", "drag", "type_text", "press_key", "invoke", "set_value", "select_option"];
+    private static readonly HashSet<string> Operations = [.. Observations, "activate_window", "click", "scroll", "drag", "type_text", "press_key", "invoke", "set_value", "select_option", "execute_form"];
     private readonly SemaphoreSlim _serial = new(1, 1);
     private Process? _process;
     private bool _faulted;
@@ -58,7 +58,7 @@ internal sealed class DesktopControlTool(DesktopSkillGate gate, Action? cancelDe
     private volatile bool _disposed;
     internal bool HasStarted => _process is not null;
     public ToolDescriptor Descriptor { get; } = new(new ToolId(Id),
-        "Use OmniDesktop Control through the active desktop-control skill. Read the skill first. " +
+        "Use OmniDesktop Control through the active desktop-control skill. Use execute_form for bounded, verified multi-field workflows. Read the skill first. " +
         (supportsVision ? "This route can receive window screenshots." : "This route can use accessibility and menus, but cannot receive screenshots."),
         new InputSchema(Schema), ["desktop", "native", "skill"], false, false, ToolRisk.High,
         ComponentSource.Core(), ToolProtection.None, EffectClass.NonIdempotent);
@@ -103,11 +103,11 @@ internal sealed class DesktopControlTool(DesktopSkillGate gate, Action? cancelDe
             if (!gate.IsCurrent()) throw new InvalidOperationException("desktop-control skill was released or changed; activate it again.");
             if (_faulted) throw new InvalidOperationException("Native desktop channel failed; start a new turn and observe again. No action was retried.");
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeout.CancelAfter(TimeSpan.FromSeconds(20));
             try
             {
                 using var args = JsonDocument.Parse(authorized.Intent.NormalizedArgumentsJson);
                 var operation = args.RootElement.GetProperty("operation").GetString()!;
+                timeout.CancelAfter(TimeSpan.FromSeconds(operation == "execute_form" ? 65 : 20));
                 var parameters = args.RootElement.GetProperty("arguments");
                 var screenshotRequested = RequestsScreenshot(operation, parameters);
                 if (screenshotRequested && !supportsVision)

@@ -5,6 +5,7 @@ use crate::{
 use base64::Engine;
 use serde_json::{Value, json};
 use std::{
+    cell::RefCell,
     collections::HashMap,
     io::{Read, Write},
     os::windows::process::CommandExt,
@@ -94,17 +95,35 @@ fn uid() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
 fn worker(kind: &str, data: Value) -> Result<Value> {
-    let mut child = Command::new(
-        std::env::current_exe()
-            .map_err(|_| Error::new("WORKER_FAILED", "Cannot locate native worker."))?,
-    )
-    .args(["--worker", kind])
-    .creation_flags(0x08000000)
-    .stdin(Stdio::piped())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::null())
-    .spawn()
-    .map_err(|_| Error::new("WORKER_FAILED", "Cannot launch native worker."))?;
+    crate::operation::check()?;
+    let _worker_time = crate::operation::span(match kind {
+        "accessibility" => "worker.uia",
+        "focus" => "worker.focus",
+        "capture" => "worker.capture",
+        "uia_action" => "worker.uia_action",
+        _ => "worker.menu",
+    });
+    let spawn_time = crate::operation::span("worker.spawn");
+    let mut child =
+        Command::new(std::env::current_exe().map_err(|_| {
+            Error::new("WORKER_FAILED", "No se pudo localizar el proceso auxiliar.")
+        })?)
+        .args(["--worker", kind])
+        .arg(crate::user_input::cookie().to_string())
+        // Read-only COM workers use redirected pipes and need no console host.
+        // Capture and action workers keep their established flags until their
+        // backend-specific compatibility matrices have also been measured.
+        .creation_flags(if matches!(kind, "accessibility" | "focus" | "menu") {
+            0x00000008
+        } else {
+            0x08000000
+        })
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| Error::new("WORKER_FAILED", "No se pudo iniciar el proceso auxiliar."))?;
+    drop(spawn_time);
     let sent = child
         .stdin
         .take()
@@ -115,7 +134,7 @@ fn worker(kind: &str, data: Value) -> Result<Value> {
         let _ = child.wait();
         return Err(Error::new(
             "WORKER_FAILED",
-            "Cannot write native worker request.",
+            "No se pudo enviar la solicitud al proceso auxiliar.",
         ));
     }
     let stdout = child.stdout.take().unwrap();
@@ -127,8 +146,9 @@ fn worker(kind: &str, data: Value) -> Result<Value> {
             .map(|_| data)
     });
     let started = Instant::now();
+    let wait_time = crate::operation::span("worker.io_wait");
     loop {
-        if crate::indicator::cancelled() {
+        if crate::indicator::cancelled() || crate::operation::check().is_err() {
             let _ = child.kill();
             let _ = child.wait();
             let _ = reader.join();
@@ -145,7 +165,7 @@ fn worker(kind: &str, data: Value) -> Result<Value> {
                 let _ = reader.join();
                 return Err(Error::new(
                     &format!("{}_TIMEOUT", kind.to_uppercase()),
-                    "Isolated native worker timed out and was terminated.",
+                    "Se agotÃ³ el tiempo del proceso auxiliar y se cerrÃ³.",
                 ));
             }
         }
@@ -155,9 +175,20 @@ fn worker(kind: &str, data: Value) -> Result<Value> {
         .ok()
         .and_then(|v| v.ok())
         .filter(|v| v.len() <= 4 * 1024 * 1024)
-        .ok_or_else(|| Error::new("WORKER_FAILED", "Invalid worker output."))?;
-    let answer: Value = serde_json::from_slice(&raw)
-        .map_err(|_| Error::new("WORKER_FAILED", "Malformed native worker output."))?;
+        .ok_or_else(|| {
+            Error::new(
+                "WORKER_FAILED",
+                "La salida del proceso auxiliar es invÃ¡lida.",
+            )
+        })?;
+    drop(wait_time);
+    let _decode_time = crate::operation::span("worker.decode_json");
+    let answer: Value = serde_json::from_slice(&raw).map_err(|_| {
+        Error::new(
+            "WORKER_FAILED",
+            "No se pudo interpretar la salida del proceso auxiliar.",
+        )
+    })?;
     if answer["ok"] != true {
         return Err(Error::from_value(&answer["error"]));
     }
@@ -180,6 +211,9 @@ pub struct Server {
     switcher_ocr: bool,
     bindings: HashMap<String, (String, String)>,
     observations: HashMap<String, Observation>,
+    persistent_uia: bool,
+    uia_host: RefCell<Option<crate::uia_worker::Worker>>,
+    product_version: &'static str,
 }
 impl Server {
     pub fn new(output: PathBuf, ttl: f64, allow_input: bool) -> Self {
@@ -192,6 +226,9 @@ impl Server {
             switcher_ocr: false,
             bindings: HashMap::new(),
             observations: HashMap::new(),
+            persistent_uia: false,
+            uia_host: RefCell::new(None),
+            product_version: env!("CARGO_PKG_VERSION"),
         }
     }
     /// Adapter policy, never supplied by tool arguments. OmniCore leaves this disabled.
@@ -201,17 +238,71 @@ impl Server {
     pub fn allow_switcher_ocr(&mut self) {
         self.switcher_ocr = true;
     }
+    pub fn set_product_version(&mut self, version: &'static str) {
+        self.product_version = version;
+    }
     pub fn validate_key_sequence(&self, p: &Value) -> Result<()> {
         input::validate_sequence(p)
     }
     pub fn allow_owned_popup_input(&mut self) {
         self.allow_owned_popups = true;
     }
+    /// The embedded adapter opts in. The shared driver's one-shot mode
+    /// remains available to its existing callers.
+    pub fn enable_persistent_uia(&mut self) {
+        self.persistent_uia = true;
+    }
+    fn uia(&self, kind: &str, data: Value) -> Result<Value> {
+        if !self.persistent_uia {
+            return worker(kind, data);
+        }
+        crate::operation::check()?;
+        let _span = crate::operation::span(match kind {
+            "accessibility" => "worker.uia",
+            "focus" => "worker.focus",
+            "uia_action" => "worker.uia_action",
+            _ => "worker.menu",
+        });
+        let mut host = self.uia_host.borrow_mut();
+        if host.as_mut().is_some_and(|worker| !worker.available()) {
+            host.take();
+        }
+        if host.is_none() {
+            *host = Some(crate::uia_worker::Worker::start()?);
+        }
+        let worker = host.as_mut().unwrap();
+        let result = worker.call(kind, data);
+        if !worker.available() {
+            host.take();
+        }
+        result
+    }
     pub fn inspect_accessibility(&self, h: isize, maximum: usize) -> Result<Value> {
         native::validate_target(h)?;
-        worker(
+        self.uia(
             "accessibility",
             json!({"hwnd":h,"max_elements":maximum.min(500)}),
+        )
+    }
+    pub fn inspect_task_switcher(&self, h: isize, title: &str) -> Result<Value> {
+        native::validate_target(h)?;
+        self.uia(
+            "accessibility",
+            json!({"hwnd":h,"max_elements":500,"task_switcher_title":title}),
+        )
+    }
+    pub fn activate_task_switcher_card(&self, h: isize, card: &Value, stamp: u32) -> Result<Value> {
+        if !self.allow_input {
+            return Err(Error::new(
+                "INPUT_DISABLED",
+                "La entrada de escritorio está desactivada.",
+            ));
+        }
+        let window = native::describe(h)?;
+        self.uia(
+            "uia_action",
+            json!({"hwnd":h,"identity":native::identity(&window)?,"element":card,
+                "operation":"task_switcher","input_stamp":stamp}),
         )
     }
     fn invalidate(&mut self, id: &str) {
@@ -419,6 +510,109 @@ impl Server {
         }
         Ok((point_x as i32, point_y as i32))
     }
+    fn execute_form(&mut self, p: &Value) -> Result<Value> {
+        let fields = crate::forms::validate_form(p)?;
+        let writes = fields
+            .iter()
+            .any(|f| f.get("value").is_some() || f.get("option").is_some());
+        if writes && !self.allow_input {
+            return Err(Error::new(
+                "INPUT_DISABLED",
+                "La entrada está deshabilitada.",
+            ));
+        }
+        let started = Instant::now();
+        let _deadline = crate::operation::DeadlineScope::enter(Duration::from_secs(60));
+        let _input = if writes {
+            Some(crate::user_input::Scope::enter()?)
+        } else {
+            None
+        };
+        let (h, w) = self.resolve(p)?;
+        let window = json!({"id":w["id"],"pid":w["pid"],"identity":w["identity"]});
+        let mut completed = Vec::new();
+        let mut active = Value::Null;
+        let result = (|| {
+            if writes {
+                self.call(
+                    "activate_window",
+                    &json!({"window":window,"fallback":"task_switcher"}),
+                )?;
+            }
+            for field in fields {
+                let (method, property) = if field.get("value").is_some() {
+                    ("set_value", "value")
+                } else if field.get("option").is_some() {
+                    ("select_option", "option")
+                } else {
+                    continue;
+                };
+                active = crate::forms::selector(field);
+                crate::indicator::check()?;
+                let find =
+                    self.state(&json!({"window":window,"find":active,"include_text":true}))?;
+                if find["matched"] != true || find["matches"][0]["enabled"] != true {
+                    return Err(Error::new(
+                        "ELEMENT_UNAVAILABLE",
+                        "El campo no es único o no está habilitado.",
+                    ));
+                }
+                let mut action = json!({"window":window,"observation_id":find["observation_id"],
+                    "element_index":find["matches"][0]["element_index"]});
+                action[property] = field[property].clone();
+                self.call(method, &action)?;
+                completed.push(active.clone());
+                if let Some(wait) = field.get("wait_until") {
+                    let mut wait = wait.clone();
+                    wait["wait_ms"] = field.get("wait_timeout_ms").cloned().unwrap_or(json!(3000));
+                    if self.state(&json!({"window":window,"find":wait,"include_text":true}))?["matched"]
+                        != true
+                    {
+                        return Err(Error::new(
+                            "WAIT_TIMEOUT",
+                            "No se confirmó el control dependiente.",
+                        ));
+                    }
+                }
+            }
+            active = Value::Null;
+            let mut proof = Vec::with_capacity(fields.len());
+            for chunk in fields.chunks(20) {
+                crate::indicator::check()?;
+                let (_, current) = self.resolve(&json!({"window":window}))?;
+                let queries: Vec<_> = chunk
+                    .iter()
+                    .map(|f| {
+                        let mut q = crate::forms::selector(f);
+                        q["include_value"] = json!(true);
+                        q
+                    })
+                    .collect();
+                let state = self.observe(
+                    h,
+                    current,
+                    &json!({"include_text":true,"max_elements":500,"lookup_queries":queries}),
+                )?;
+                for (field, query) in chunk.iter().zip(&queries) {
+                    let mut finding = state.clone();
+                    crate::forms::project(&mut finding, query);
+                    proof.push(crate::forms::proof(field, &finding));
+                }
+            }
+            let verified = proof.iter().filter(|f| f.get("status").is_none()).count();
+            Ok(
+                json!({"verified":verified == fields.len(),"verified_fields":verified,"fields":proof,
+                "completed_field_actions":completed.len(),"elapsed_ms":started.elapsed().as_millis(),"automatic_retry":false}),
+            )
+        })();
+        result.map_err(|mut error: Error| {
+            error.retriable = false;
+            error.context["completed_field_actions"] = json!(completed);
+            error.context["failed_field"] = active;
+            error.context["automatic_retry"] = json!(false);
+            error
+        })
+    }
     fn state(&mut self, p: &Value) -> Result<Value> {
         let (h, w) = self.resolve(p)?;
         if task_switcher::shell_switcher(h as u64) {
@@ -466,6 +660,7 @@ impl Server {
         }
         let mut params = p.clone();
         params["include_text"] = json!(true);
+        params["lookup_queries"] = json!([find]);
         if params.get("max_elements").is_none() {
             params["max_elements"] = json!(500);
         }
@@ -481,9 +676,9 @@ impl Server {
                 }
                 return Ok(state);
             }
-            std::thread::sleep(
+            crate::operation::sleep(
                 Duration::from_millis(100).min(budget.saturating_sub(started.elapsed())),
-            );
+            )?;
         }
     }
     fn observe(&mut self, h: isize, w: Value, p: &Value) -> Result<Value> {
@@ -536,10 +731,17 @@ impl Server {
                 shots.push(metadata);
             }
             let a = if text {
-                worker(
-                    "accessibility",
-                    json!({"hwnd":h,"max_elements":integer(p,"max_elements",200,1,500)?}),
-                )?
+                {
+                    let mut inspection = json!({"hwnd":h,"max_elements":integer(p,"max_elements",200,1,500)?,
+                        "observation_id":oid,"tree_identity":w["identity"]});
+                    if let Some(queries) = p["lookup_queries"].as_array()
+                        && (1..=20).contains(&queries.len())
+                        && serde_json::to_vec(queries).is_ok_and(|data| data.len() <= 48 * 1024)
+                    {
+                        inspection["lookup_queries"] = json!(queries);
+                    }
+                    self.uia("accessibility", inspection)?
+                }
             } else {
                 Value::Null
             };
@@ -581,7 +783,12 @@ impl Server {
         let _ = std::fs::remove_file(path);
         result
     }
-    fn activate_with_switcher(&mut self, origin: u64, h: isize, w: &Value) -> Result<&'static str> {
+    fn activate_with_switcher(
+        &mut self,
+        origin: u64,
+        h: isize,
+        w: &Value,
+    ) -> Result<(&'static str, String)> {
         let title = w["title"].as_str().unwrap_or_default();
         let windows: Vec<_> = native::windows(false)
             .into_iter()
@@ -614,7 +821,13 @@ impl Server {
                     "include_screenshot":true,"include_text":false,"capture_backend":"printwindow"
                 }))?;
                 self.invalidate(&format!("0x{:x}", switcher.hwnd()));
-                (task_switcher::visual_card(&state, title, &windows)?, "ocr")
+                (
+                    task_switcher::CardPoint {
+                        coordinates: task_switcher::visual_card(&state, title, &windows)?,
+                        element: None,
+                    },
+                    "ocr",
+                )
             }
             None => {
                 return Err(Error::new(
@@ -633,20 +846,20 @@ impl Server {
                 "Cambió la ventana antes de elegir su tarjeta.",
             ));
         }
-        switcher.select(point, h as u64, stamp)?;
+        let method = switcher.select(self, &point, h as u64, stamp)?;
         if self.bind(h)?["identity"] != w["identity"] {
             return Err(Error::new(
                 "WINDOW_CHANGED",
                 "Cambió la identidad de la ventana activada.",
             ));
         }
-        Ok(source)
+        Ok((source, method))
     }
     fn call(&mut self, method: &str, p: &Value) -> Result<Value> {
         crate::indicator::check()?;
         match method {
             "capabilities" => Ok(
-                json!({"protocol":"ndjson-v2-independent","implementation":"rust","product":"OmniDesktop Control","input_enabled":self.allow_input,"activation_fallback":"task_switcher","task_switcher_ocr":self.switcher_ocr,"observation_ttl_seconds":self.ttl,"capture_backend":"wgc","capture_backends":["wgc","printwindow"],"engine_version":env!("CARGO_PKG_VERSION"),"capture_scope":"window-only","activity_indicator":"purple-curtain","cancellation":["button","Escape"],"accessibility_backend":"Microsoft UI Automation","input_backend":"SendInput","compact_find":true,"screenshot_region":true,"methods":["list_windows","get_window","activate_window","get_window_state","click","scroll","drag","type_text","press_key","invoke","set_value","select_option"]}),
+                json!({"protocol":"ndjson-v2-independent","implementation":"rust","product":"OmniDesktop Control","input_enabled":self.allow_input,"activation_fallback":"task_switcher","task_switcher_ocr":self.switcher_ocr,"observation_ttl_seconds":self.ttl,"capture_backend":"wgc","capture_backends":["wgc","printwindow"],"engine_version":env!("CARGO_PKG_VERSION"),"capture_scope":"window-only","activity_indicator":"purple-curtain","cancellation":["button","Escape"],"accessibility_backend":"Microsoft UI Automation","input_backend":"SendInput","compact_find":true,"persistent_uia":self.persistent_uia,"incremental_uia":self.persistent_uia,"form_max_fields":48,"screenshot_region":true,"methods":["list_windows","get_window","activate_window","get_window_state","click","scroll","drag","type_text","press_key","invoke","set_value","select_option","execute_form"]}),
             ),
             "list_windows" => {
                 let hidden = boolean(p, "include_hidden", false)?;
@@ -658,7 +871,14 @@ impl Server {
                 Ok(json!(list))
             }
             "get_window" => Ok(self.resolve(p)?.1),
-            "get_window_state" => self.state(p),
+            "get_window_state" => {
+                let mut public = p.clone();
+                if let Some(object) = public.as_object_mut() {
+                    object.remove("lookup_queries");
+                }
+                self.state(&public)
+            }
+            "execute_form" => self.execute_form(p),
             "activate_window" => {
                 if !self.allow_input {
                     return Err(Error::new("INPUT_DISABLED", "Input is disabled."));
@@ -727,9 +947,9 @@ impl Server {
                 if fallback {
                     self.invalidate(w["id"].as_str().unwrap());
                     match self.activate_with_switcher(origin, h, &w) {
-                        Ok(source) => {
+                        Ok((source, selection_method)) => {
                             return Ok(json!({"window":self.bind(h)?,"activated":true,
-                            "activation_method":"task_switcher","selection_source":source,"requires_fresh_observation":true}));
+                            "activation_method":"task_switcher","selection_source":source,"selection_method":selection_method,"requires_fresh_observation":true}));
                         }
                         Err(error)
                             if matches!(
@@ -815,11 +1035,11 @@ impl Server {
                             "Refresh accessibility before an element action.",
                         )
                     })?;
-                let result = worker(
+                let result = self.uia(
                     "uia_action",
                     json!({"hwnd":h,"identity":native::identity(&w)?,"element":element,"operation":method,
                         "value":p.get("value"),"option":p.get("option"),"allow_owned_popups":self.allow_owned_popups,
-                        "refresh_expired":o.created.elapsed().as_secs_f64()>o.ttl}),
+                        "observation_id":p["observation_id"],"refresh_expired":o.created.elapsed().as_secs_f64()>o.ttl}),
                 );
                 self.invalidate(w["id"].as_str().unwrap());
                 Ok(
@@ -864,6 +1084,8 @@ impl Server {
     }
     pub fn dispatch(&mut self, r: Value) -> Value {
         let id = r["id"].clone();
+        let timing = r["params"]["include_timing"] == true;
+        let measurement = crate::operation::Measurement::begin(timing);
         let result = if !r.is_object() || !(id.is_string() || id.is_i64() || id.is_u64()) {
             Err(Error::new(
                 "INVALID_REQUEST",
@@ -878,6 +1100,21 @@ impl Server {
             )
         };
         match result {
+            Ok(mut v) if r["method"] == "capabilities" => {
+                v["version"] = json!(self.product_version);
+                if timing {
+                    v["timing"] = measurement.value();
+                }
+                json!({"id":id,"ok":true,"result":v})
+            }
+            Ok(mut v) if timing && v.is_object() => {
+                v["timing"] = measurement.value();
+                json!({"id":id,"ok":true,"result":v})
+            }
+            Err(mut e) if timing => {
+                e.context["timing"] = measurement.value();
+                json!({"id":id,"ok":false,"error":e.value()})
+            }
             Ok(v) => json!({"id":id,"ok":true,"result":v}),
             Err(e) => json!({"id":id,"ok":false,"error":e.value()}),
         }

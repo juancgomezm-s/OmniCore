@@ -4,9 +4,7 @@ use crate::{
     server::{Error, Result, Server},
     switcher_ocr, windowing,
 };
-use serde_json::Value;
-#[cfg(test)]
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
     os::windows::ffi::OsStringExt,
     path::PathBuf,
@@ -83,6 +81,11 @@ fn unavailable(reason: &str) -> Error {
 
 pub struct TaskSwitcher(u64);
 
+pub struct CardPoint {
+    pub coordinates: (i32, i32),
+    pub element: Option<Value>,
+}
+
 pub fn input_stamp() -> Result<u32> {
     let mut last = LASTINPUTINFO {
         cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
@@ -127,11 +130,11 @@ impl TaskSwitcher {
         self.0
     }
 
-    pub fn card(&self, engine: &Server, title: &str) -> Result<Option<(i32, i32)>> {
+    pub fn card(&self, engine: &Server, title: &str) -> Result<Option<CardPoint>> {
         if foreground() != self.0 {
             return Err(unavailable("El selector perdió el primer plano."));
         }
-        let state = engine.inspect_accessibility(self.0 as isize, 500)?;
+        let state = engine.inspect_task_switcher(self.0 as isize, title)?;
         if state["elements"]
             .as_array()
             .into_iter()
@@ -148,7 +151,13 @@ impl TaskSwitcher {
         Ok(card_point(&state, title))
     }
 
-    pub fn select(&self, point: (i32, i32), target: u64, expected_input: u32) -> Result<()> {
+    pub fn select(
+        &self,
+        engine: &Server,
+        point: &CardPoint,
+        target: u64,
+        expected_input: u32,
+    ) -> Result<String> {
         if foreground() != self.0 || !shell_switcher(self.0) {
             return Err(unavailable(
                 "El selector cambió antes de elegir la tarjeta.",
@@ -160,23 +169,44 @@ impl TaskSwitcher {
                 "Hubo entrada durante la observación del selector.",
             ));
         }
-        task_switcher_input(
-            self.0 as isize,
-            TaskSwitcherAction::Select(point.0, point.1),
-        )?;
-        let deadline = Instant::now() + Duration::from_millis(1200);
+        let method = (|| -> Result<String> {
+            if let Some(element) = &point.element {
+                match engine.activate_task_switcher_card(self.0 as isize, element, expected_input) {
+                    Ok(result) => return Ok(result["method"].as_str().unwrap_or("uia").to_owned()),
+                    Err(error) if error.value()["code"] == "PATTERN_UNSUPPORTED" => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            if input_stamp()? != expected_input {
+                return Err(Error::new(
+                    "INPUT_BUSY",
+                    "Cambió la entrada antes del clic.",
+                ));
+            }
+            let (x, y) = point.coordinates;
+            task_switcher_input(self.0 as isize, TaskSwitcherAction::Select(x, y))?;
+            Ok("mouse".to_owned())
+        })()?;
+        let started = Instant::now();
+        let mut changes = Vec::new();
+        let mut last = None;
         loop {
             crate::indicator::check()?;
             let current = foreground();
+            if last != Some(current) && changes.len() < 8 {
+                changes.push(json!({"id":current,"after_ms":started.elapsed().as_millis()}));
+                last = Some(current);
+            }
             if current == target {
-                return Ok(());
+                return Ok(method);
             }
-            if (current != 0 && current != self.0) || Instant::now() >= deadline {
-                return Err(unavailable(
-                    "La ventana seleccionada no quedó en primer plano.",
-                ));
+            if started.elapsed() >= Duration::from_millis(3500) {
+                return Err(unavailable("La ventana seleccionada no quedó en primer plano.")
+                    .context(json!({"selection_sent":true,"selection_method":method,
+                        "foreground":current,"foreground_changes":changes,"confirmation_ms":started.elapsed().as_millis(),
+                        "automatic_retry":false})));
             }
-            std::thread::sleep(Duration::from_millis(20));
+            crate::operation::sleep(Duration::from_millis(20))?;
         }
     }
 }
@@ -189,7 +219,7 @@ impl Drop for TaskSwitcher {
     }
 }
 
-fn card_point(state: &Value, title: &str) -> Option<(i32, i32)> {
+fn card_point(state: &Value, title: &str) -> Option<CardPoint> {
     if state["truncated"] != false {
         return None;
     }
@@ -209,10 +239,26 @@ fn card_point(state: &Value, title: &str) -> Option<(i32, i32)> {
     if w < 24 || h < 24 {
         return None;
     }
-    Some((
-        i32::try_from(x + w / 2).ok()?,
-        i32::try_from(y + h / 2).ok()?,
-    ))
+    let element = card["runtime_id"]
+        .as_array()
+        .filter(|id| !id.is_empty())
+        .map(|_| card.clone());
+    let p = &card["clickable_point"];
+    let coordinates = if let (Some(px), Some(py)) = (p["x"].as_i64(), p["y"].as_i64())
+        && (x..x + w).contains(&px)
+        && (y..y + h).contains(&py)
+    {
+        (i32::try_from(px).ok()?, i32::try_from(py).ok()?)
+    } else {
+        (
+            i32::try_from(x + w / 2).ok()?,
+            i32::try_from(y + h / 2).ok()?,
+        )
+    };
+    Some(CardPoint {
+        coordinates,
+        element,
+    })
 }
 
 fn named_card(row: &Value, title: &str) -> bool {
@@ -301,17 +347,25 @@ mod tests {
             "enabled":true,"bounds":{"x":-100,"y":100,"width":90,"height":70}});
         let state = |rows| json!({"elements":rows,"truncated":false});
         assert_eq!(
-            card_point(&state(vec![card.clone()]), "Corbiz (QA)"),
+            card_point(&state(vec![card.clone()]), "Corbiz (QA)").map(|card| card.coordinates),
             Some((-55, 135))
         );
-        assert_eq!(card_point(&state(vec![card.clone()]), "Corbiz"), None);
-        assert_eq!(
-            card_point(&state(vec![card.clone(), card.clone()]), "Corbiz (QA)"),
-            None
-        );
+        assert!(card_point(&state(vec![card.clone()]), "Corbiz").is_none());
+        assert!(card_point(&state(vec![card.clone(), card.clone()]), "Corbiz (QA)").is_none());
         let mut button = card;
         button["control_type_id"] = json!(50000);
-        assert_eq!(card_point(&state(vec![button]), "Corbiz (QA)"), None);
+        assert!(card_point(&state(vec![button]), "Corbiz (QA)").is_none());
+    }
+
+    #[test]
+    fn selects_current_uia_card_and_clickable_point_when_available() {
+        let row = json!({"name":"Corbiz (QA)","control_type_id":50007,"offscreen":false,
+            "enabled":true,"runtime_id":[42,17],"bounds":{"x":100,"y":100,"width":200,"height":100},
+            "clickable_point":{"x":130,"y":150}});
+        let state = json!({"elements":[row.clone()],"truncated":false});
+        let card = card_point(&state, "Corbiz (QA)").unwrap();
+        assert_eq!(card.coordinates, (130, 150));
+        assert_eq!(card.element, Some(row));
     }
 
     #[test]

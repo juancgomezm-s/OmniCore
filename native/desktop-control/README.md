@@ -68,13 +68,19 @@ MCP ni rutas de fuentes en el equipo de destino. WGC es predeterminado y PrintWi
 se elige explícitamente. Se incorporan `image_scale`, `invoke`, `set_value`, texto
 seleccionado, rueda horizontal y más alias de teclado. Véase el README del núcleo.
 
-## Formularios y recortes en 0.7.15
+## Formularios y recortes en 0.7.22
 
 Usa `get_window_state` con `find` para buscar un campo por nombre y tipo dentro
 de `within`. La búsqueda devuelve los índices de la observación, puede esperar
 un campo habilitado y marca resultados ambiguos o incompletos. `select_option`
 selecciona una etiqueta exacta dentro de un ComboBox o List observado, incluso
 fuera de vista cuando el proveedor UIA la expone. Verifica el valor después.
+
+`execute_form` acepta hasta 48 campos con selectores, `value` u `option` y
+lecturas finales verificadas. El Host conserva la autorización del lote, identidad
+de ventana, cancelación y resultado parcial sin reintentos automáticos. El host
+UIA persistente procesa las consultas selectivas y transfiere cambios incrementales
+del árbol cuando hay una base válida. El transporte sigue siendo NDJSON.
 
 `screenshot_region` recorta en píxeles físicos relativos a la ventana antes de
 aplicar `image_scale`. Requiere `include_screenshot: true` y una ruta con visión.
