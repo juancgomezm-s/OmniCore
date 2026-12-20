@@ -3,7 +3,7 @@ name: desktop-control
 description: Controla aplicaciones Windows con accesibilidad, menús, teclado, ratón, formularios por lote y capturas si el modelo admite imágenes.
 ---
 
-# OmniDesktop Control 0.7.27
+# OmniDesktop Control 0.7.28
 
 Responde en el idioma del usuario y conserva las etiquetas de pantalla. Usa la
 herramienta `desktop.control` del Host; la skill se activa para tareas de

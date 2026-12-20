@@ -4,11 +4,24 @@ param(
     [ValidateSet('Stable', 'Preview')][string]$Channel = 'Stable',
     [string]$Version,
     [string]$Prefix,
-    [switch]$NoPathPersistence
+    [switch]$NoPathPersistence,
+    [switch]$ConfigureCodex
 )
 
 $script:OmniInstallMessages = ConvertFrom-Json @'
 {
+  "codexFailed": [
+    "OmniCore instalado. No se pudo registrar Codex. Revisa el perfil y ejecuta omni desktop codex install.",
+    "OmniCore installed. Codex registration failed. Check your profile and run omni desktop codex install.",
+    "OmniCore est install\u00e9. Inscription Codex impossible. Consultez votre profil et lancez omni desktop codex install.",
+    "OmniCore installato. Registrazione Codex non riuscita. Controlla il profilo ed esegui omni desktop codex install."
+  ],
+  "codexReady": [
+    "Reinicia Codex y abre una nueva conversaci\u00f3n.",
+    "Restart Codex and open a new conversation.",
+    "Red\u00e9marrez Codex et ouvrez une conversation.",
+    "Riavvia Codex e apri una nuova conversazione."
+  ],
   "noRelease": [
     "No hay una release publicada para esa selecci\u00f3n. Para las candidatas usa -Channel Preview.",
     "No published release matches. For candidates use -Channel Preview.",
@@ -518,7 +531,7 @@ function Add-OmniUserCommandPath {
 function Install-OmniCore {
     [CmdletBinding()]
     param([ValidateSet('Stable', 'Preview')][string]$Channel = 'Stable', [string]$Version, [string]$Prefix,
-        [switch]$NoPathPersistence)
+        [switch]$NoPathPersistence, [switch]$ConfigureCodex)
     $ErrorActionPreference = 'Stop'
     if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT -or -not [Environment]::Is64BitOperatingSystem) {
         throw (Get-OmniInstallText 'windowsRequired')
@@ -582,6 +595,16 @@ function Install-OmniCore {
         if (($env:PATH -split ';') -inotcontains $commandDirectory) { $env:PATH = $commandDirectory + ';' + $env:PATH }
         if (-not $NoPathPersistence) { Add-OmniUserCommandPath $commandDirectory }
         Write-Host ((Get-OmniInstallText 'installed') -f $manifest.version)
+        if ($ConfigureCodex) {
+            # An older CLI could interpret an unknown command as a model prompt.
+            $adapter = Join-Path $commandDirectory 'node_modules/omnicore-cli/dist/npm/native/omnidesktop-control.exe'
+            if (-not (Test-Path -LiteralPath "$adapter.sha256" -PathType Leaf)) {
+                throw (Get-OmniInstallText 'codexFailed')
+            }
+            & (Join-Path $commandDirectory 'omni.cmd') desktop codex install
+            if ($LASTEXITCODE -ne 0) { throw (Get-OmniInstallText 'codexFailed') }
+            Write-Host (Get-OmniInstallText 'codexReady')
+        }
         Write-Host ((Get-OmniInstallText 'command') -f (Join-Path $commandDirectory 'omni.cmd'))
         if ($Prefix -and $NoPathPersistence) { Write-Host (Get-OmniInstallText 'customPath') }
     } finally {

@@ -5,6 +5,40 @@ const { EventEmitter } = require('node:events');
 const path = require('node:path');
 const test = require('node:test');
 const { run } = require('./launcher');
+const fs = require('node:fs');
+const crypto = require('node:crypto');
+const os = require('node:os');
+
+test('Codex administration uses only the packaged connector and never sends a prompt', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'omni codex '));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const exe = path.join(root, 'dist', 'npm', 'native', 'omnidesktop-control.exe');
+  fs.mkdirSync(path.dirname(exe), { recursive: true });
+  fs.writeFileSync(exe, 'fixture');
+  fs.writeFileSync(exe + '.sha256', crypto.createHash('sha256').update('fixture').digest('hex'));
+  for (const [verb, action] of [['install', ['integrate','codex']], ['status', ['doctor','--check-codex']],
+                                ['remove', ['remove-integration','codex']]]) {
+    const { parent, options, calls, child } = makeHarness();
+    parent.platform = 'win32';
+    run(['desktop','codex',verb], { ...options, packageRoot: root });
+    assert.deepEqual(calls, [[exe, action, { stdio: 'inherit', windowsHide: true }]]);
+    child.emit('exit', 31, null);
+    assert.equal(parent.exitCode, 31);
+  }
+  for (const args of [[], ['install','other'], ['unknown']]) {
+    const { parent, options, calls } = makeHarness();
+    parent.platform = 'win32';
+    run(['desktop','codex',...args], { ...options, packageRoot: root });
+    assert.equal(calls.length, 0);
+    assert.equal(parent.exitCode, 2);
+  }
+  fs.appendFileSync(exe, 'tampered');
+  const { parent, options, calls } = makeHarness();
+  parent.platform = 'win32';
+  run(['desktop','codex','install'], { ...options, packageRoot: root });
+  assert.equal(calls.length, 0);
+  assert.equal(parent.exitCode, 1);
+});
 
 function makeHarness() {
   const child = new EventEmitter();

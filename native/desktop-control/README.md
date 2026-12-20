@@ -1,5 +1,25 @@
 # OmniDesktop Control para OmniCore
 
+## Windows x64, 0.7.28
+
+El workspace de Cargo compila dos ejecutables. El Host usa exclusivamente
+`omnicore-desktop.exe` con el protocolo interno, el motor de permisos y
+la skill incorporada. El conector opcional `omnidesktop-control.exe`
+expone MCP por stdio para Codex y se registra sólo a petición del usuario.
+En la CLI instalada usa `omni desktop codex install`, `status` o `remove`.
+Los ejecutables se distribuyen juntos para que la ruta del conector se
+mantenga durante las actualizaciones del paquete.
+
+El adaptador MCP procede de OmniDesktop Control 0.7.28. La biblioteca
+`mcp/engine` incluye por ruta los módulos idénticos de
+`native/desktop-engine` (entrada, cancelación, UIA y referencias de grupos).
+Las variantes de protocolo, captura adaptativa, disposición y observación
+permanecen separadas. Al importar nuevas versiones, prueba ambos binarios con
+`build.ps1` y verifica que estén presentes los dos hashes antes de publicar.
+El OCR es opcional y requiere el runtime verificado que se describe abajo.
+
+### Protocolo del Host
+
 Adaptador de OmniCore para Windows x64 sobre `../desktop-engine`. Captura con WGC o GDI/PrintWindow,
 accesibilidad mediante Microsoft UI Automation y entrada con SendInput. No utiliza
 el ejecutable original, Python ni un servidor HTTP/MCP.

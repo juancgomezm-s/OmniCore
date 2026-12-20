@@ -4,6 +4,39 @@ const path = require('node:path');
 const fs = require('node:fs');
 const { spawn } = require('node:child_process');
 const windowsTerminal = require('./windows-terminal');
+const crypto = require('node:crypto');
+
+// Explicit, local administration only. Never forward malformed requests to a model.
+function codexCommand(args, dllPath, parent, stderr) {
+  const actions = new Map([
+    ['install', ['integrate', 'codex']],
+    ['status', ['doctor', '--check-codex']],
+    ['remove', ['remove-integration', 'codex']]
+  ]);
+  if (args.length !== 3 || !actions.has(args[2])) {
+    stderr.write('omni desktop codex <install|status|remove>\n');
+    parent.exitCode = 2;
+    return null;
+  }
+  const exe = path.join(path.dirname(dllPath), 'native', 'omnidesktop-control.exe');
+  try {
+    const pin = fs.readFileSync(exe + '.sha256', 'utf8').trim();
+    if (parent.platform === 'win32' && /^[a-f0-9]{64}$/.test(pin) &&
+        pin === crypto.createHash('sha256').update(fs.readFileSync(exe)).digest('hex'))
+      return [exe, actions.get(args[2])];
+  } catch { /* Missing or incomplete installation. */ }
+  const language = (parent.env?.OMNI_LOCALE || Intl.DateTimeFormat().resolvedOptions().locale)
+    .toLowerCase().split(/[-_]/)[0];
+  const errors = {
+    es: 'Falta el conector de Codex o su hash no coincide. Reinstala OmniCore para Windows x64.',
+    en: 'Codex connector missing or hash mismatch. Reinstall OmniCore for Windows x64.',
+    fr: 'Connecteur Codex absent ou empreinte incorrecte. Réinstallez OmniCore pour Windows x64.',
+    it: 'Connettore Codex assente o hash errato. Reinstalla OmniCore per Windows x64.'
+  };
+  stderr.write((errors[language] || errors.en) + '\n');
+  parent.exitCode = 1;
+  return null;
+}
 
 const signalExitCodes = {
   SIGHUP: 129,
@@ -28,7 +61,8 @@ function run(args = process.argv.slice(2), options = {}) {
     return null;
   }
 
-  if (!stayHere && windowsTerminal.eligible(args, parentProcess)) {
+  const codex = args[0] === 'desktop' && args[1] === 'codex';
+  if (!codex && !stayHere && windowsTerminal.eligible(args, parentProcess)) {
     let launch;
     try { launch = windowsTerminal.prepare(packageRoot, parentProcess, options.terminalFs); }
     catch { /* Read-only profile folders retain the current-terminal path. */ }
@@ -64,7 +98,7 @@ function run(args = process.argv.slice(2), options = {}) {
   }
 
   const startup = require('./startup-updates');
-  if (parentProcess.env && (parentProcess === process || options.startupUpdates === true || options.startupOptions)
+  if (!codex && parentProcess.env && (parentProcess === process || options.startupUpdates === true || options.startupOptions)
       && startup.eligible(args) && options.startupUpdates !== false) {
     const completion = startup.runManaged(dllPath, args, {
       spawn: spawnProcess, process: parentProcess, stderr, ...options.startupOptions
@@ -73,7 +107,9 @@ function run(args = process.argv.slice(2), options = {}) {
     return completion;
   }
 
-  const child = spawnProcess('dotnet', [dllPath, ...args], {
+  const command = codex ? codexCommand(args, dllPath, parentProcess, stderr) : ['dotnet', [dllPath, ...args]];
+  if (!command) return null;
+  const child = spawnProcess(command[0], command[1], {
     stdio: 'inherit',
     windowsHide: true
   });
@@ -102,7 +138,7 @@ function run(args = process.argv.slice(2), options = {}) {
 
   child.once('error', error => {
     removeSignalHandlers();
-    if (error.code === 'ENOENT') {
+    if (!codex && error.code === 'ENOENT') {
       stderr.write('No se encontró dotnet. Instala el runtime de .NET 10 y vuelve a ejecutar omni.\n');
     } else {
       stderr.write(`No se pudo iniciar OmniCore: ${error.message}\n`);

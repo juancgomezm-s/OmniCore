@@ -1,11 +1,15 @@
 [package]
 name = "omnicore-desktop"
-version = "0.7.27"
+version = "0.7.28"
 edition = "2024"
 license = "MIT"
 
 [dependencies]
 desktop-engine = { path = "../desktop-engine", version = "=0.6.0" }
+
+[workspace]
+members = ["mcp", "mcp/engine"]
+resolver = "3"
 
 [profile.release]
 lto = true

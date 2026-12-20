@@ -24,7 +24,7 @@ repositorio, Git, el SDK de .NET ni Rust. Actualmente la entrega publicada es pr
 **npm — alternativa si ya tienes Node.js 20+ con npm y el runtime .NET 10 x64:**
 
 ```powershell
-npm.cmd install --global --ignore-scripts https://github.com/juancgomezm-s/OmniCore/releases/download/v0.1.1-rc.30/omnicore-cli-0.1.1-rc.30-win-x64.tgz
+npm.cmd install --global --ignore-scripts https://github.com/juancgomezm-s/OmniCore/releases/download/v0.1.1-rc.31/omnicore-cli-0.1.1-rc.31-win-x64.tgz
 ```
 
 Después puedes abrir la aplicación con **`omni.cmd`**, en la misma terminal.
@@ -32,7 +32,7 @@ El instalador PowerShell verifica hashes y firmas de las dependencias, las
 attestations del paquete de OmniCore y guarda la carpeta del comando en el `PATH`
 del usuario para los siguientes inicios. La alternativa npm usa el archivo de una
 versión concreta y requiere las dependencias instaladas. Para elegir una versión o un destino en PowerShell, añade
-`-Version 0.1.1-rc.30` o `-Prefix 'C:\Mis aplicaciones\OmniCore'` al primer comando.
+`-Version 0.1.1-rc.31` o `-Prefix 'C:\Mis aplicaciones\OmniCore'` al primer comando.
 El canal estable se selecciona con `-Channel Stable` cuando haya una release estable publicada.
 
 **Para actualizar, sólo ejecuta:**
@@ -48,6 +48,31 @@ Se conservan la configuración personal y un respaldo de la instalación anterio
 Si tienes una versión antigua que muestra la ayuda al ejecutar `omni update`,
 repite una vez el instalador PowerShell de arriba para incorporar este comando.
 También puedes gestionar las actualizaciones desde **Ajustes → General → Actualizaciones**.
+
+### OmniDesktop Control 0.7.28 y Codex en Windows x64
+
+Desde la rc.31, el paquete incluye el componente nativo de OmniCore y un
+conector MCP para Codex. Para instalar y registrar el conector en la misma
+operación añade `-ConfigureCodex` al instalador PowerShell de Preview.
+Por defecto la instalación y `omni update` dejan intacto el perfil de Codex.
+Si ya tienes OmniCore, cierra las sesiones que estén usando el conector y
+ejecuta `omni update`. Comprueba que se instaló la rc.31 o posterior antes
+de usar los nuevos comandos de la CLI npm.
+
+```powershell
+omni desktop codex install
+omni desktop codex status
+```
+
+Reinicia Codex y abre una sesión nueva. El registro usa `mcp --compact`
+por stdio, respeta `CODEX_HOME` y guarda la habilidad en español en
+`%USERPROFILE%\.agents\skills\omnidesktop-control`. Si ya usabas el
+instalador independiente, conserva esa conexión o retírala desde su carpeta
+antes de cambiar de proveedor. El registro evita sobrescribir entradas ajenas.
+Para desconectar el adaptador instalado por OmniCore, ejecuta
+`omni desktop codex remove` antes de desinstalar el paquete o cambiar de prefijo.
+El runtime opcional de OCR se distribuye por separado del paquete Preview.
+OmniCore sigue utilizando su propio motor de permisos y su skill nativa.
 
 OmniCore es un runtime **local-first en C#/.NET 10** para trabajar sobre repositorios con modelos locales o de frontera. Su primer cliente es el CLI `omni`; Protocol y Client también están preparados para consumidores como OmniCoder.
 

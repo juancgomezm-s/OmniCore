@@ -18,7 +18,14 @@ test('Windows distribution must include the native bytes named by its build pin'
   fs.writeFileSync(pin, crypto.createHash('sha256').update(bytes).digest('hex'));
   assert.throws(() => verifyPublishedDesktop(root, path.join(root, 'dist'), 'win32'));
   fs.writeFileSync(binary, bytes);
+  const adapter = path.join(root, 'dist', 'native', 'omnidesktop-control.exe');
+  assert.throws(() => verifyPublishedDesktop(root, path.join(root, 'dist'), 'win32'));
+  fs.writeFileSync(adapter, bytes);
+  fs.copyFileSync(pin, adapter + '.sha256');
   assert.doesNotThrow(() => verifyPublishedDesktop(root, path.join(root, 'dist'), 'win32'));
+  fs.appendFileSync(adapter, 'tampered');
+  assert.throws(() => verifyPublishedDesktop(root, path.join(root, 'dist'), 'win32'));
+  fs.writeFileSync(adapter, bytes);
   fs.appendFileSync(binary, 'tampered');
   assert.throws(() => verifyPublishedDesktop(root, path.join(root, 'dist'), 'win32'));
 });

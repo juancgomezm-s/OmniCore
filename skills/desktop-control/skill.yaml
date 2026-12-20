@@ -1,5 +1,5 @@
 id: desktop-control
-version: 0.7.27
+version: 0.7.28
 displayName: OmniDesktop Control
 sealed: true
 modelInvocable: true
