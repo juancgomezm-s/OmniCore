@@ -2468,6 +2468,7 @@ public sealed partial class OmniCliRuntime : IDisposable
         {
             var locale = UiLocaleCodes.NormalizeOrDefault(UiLocale);
             var server = Server();
+            using var conversationExecution = server.BeginConversationExecution();
             var authorization = server.AuthorizeWorkflowRequest(
                 new WorkflowRequested(new WorkflowRef(request.WorkflowId, request.Version), request.Arguments), commandId);
             server.EnsureWorkflowCompletionGate(authorization);
@@ -3129,6 +3130,7 @@ public sealed partial class OmniCliRuntime : IDisposable
         }
         try
         {
+            using var conversationExecution = Server().BeginConversationExecution();
             return await RunTurnCoreAsync(prompt, act, writeLine, cancellationToken, conversationOnly,
                 routingResume, turnBoost, turnBoostId, turnBoostConsumed, delegationId, forcedInitialToolName,
                 inputAlreadyPersisted, expectedSession, expectedRun, attachments, persistedContinuation,

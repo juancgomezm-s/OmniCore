@@ -12,6 +12,57 @@ namespace OmniCore.Host;
 
 public sealed partial class OmniServer
 {
+    private int _activeConversationExecutions;
+
+    // An unfinished journal Turn survives recovery; it is not evidence of live work.
+    // Admission and selection share the same gate so a new execution cannot start
+    // between checking this scope and publishing another conversation selection.
+    internal IDisposable BeginConversationExecution()
+    {
+        lock (_modeAuthorityMutationGate)
+        {
+            _activeConversationExecutions++;
+            return new ConversationExecutionScope(this);
+        }
+    }
+
+    private sealed class ConversationExecutionScope(OmniServer server) : IDisposable
+    {
+        private int _disposed;
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+            lock (server._modeAuthorityMutationGate) server._activeConversationExecutions--;
+        }
+    }
+
+    private bool ConversationCommandHasActiveWork(SessionId session, string command)
+    {
+        var history = _store.ReadFrom(session, 1);
+        if (_activeConversationExecutions > 0 || _activeExplorerTurns.Keys.Any(key => key.Session == session)
+            || history.Select(item => item.RunId).OfType<RunId>().Distinct().Any(run =>
+            {
+                var activity = AgentCapacity.For(_store).ReadSnapshot(session, run);
+                return activity.Active > 0 || activity.Waiting > 0;
+            })) return true;
+
+        var events = history.Select(_codecs.Decode).ToArray();
+        var closed = events.Select(payload => payload switch
+        {
+            TurnCompleted completed => (TurnId?)completed.TurnId,
+            TurnAbandoned abandoned => abandoned.TurnId,
+            _ => null,
+        }).OfType<TurnId>().ToHashSet();
+        if (!events.OfType<TurnStarted>().Any(turn => !closed.Contains(turn.TurnId))) return false;
+
+        if (command is not ("conversation.new" or "conversation.resume" or "conversation.import")) return true;
+        // A different Host may still be executing the unfinished Turn. Keep its
+        // writer lease authoritative. A recovered selection can be left untouched
+        // only after owning its lease; never abandon or replay uncertain effects.
+        if (_store is SqliteEventStore sqlite) sqlite.AcquireSessionWriterLease(session);
+        return false;
+    }
+
     private ConversationList Conversations()
     {
         var sessions = (_store as IWorkspaceJournalReader)?.ReadEvents(EventType.Of("session.created"))
@@ -66,10 +117,7 @@ public sealed partial class OmniServer
                 token.ThrowIfCancellationRequested();
                 if ((name != "conversation.import" || workspaceReceiptReserved) && _lastSessionId is { } activeSession)
                 {
-                    var events = _store.ReadFrom(activeSession, 1).Select(_codecs.Decode).ToArray();
-                    var closed = events.Select(payload => payload switch { TurnCompleted completed => completed.TurnId,
-                        TurnAbandoned abandoned => abandoned.TurnId, _ => null }).Where(turn => turn is not null).ToHashSet();
-                    if (events.OfType<TurnStarted>().Any(turn => !closed.Contains(turn.TurnId)))
+                    if (ConversationCommandHasActiveWork(activeSession, name))
                         return new(command.MessageId, "busy", "shell.conversation.busy", RuntimeCommandOutcome.Deferred("active_turn"));
                 }
                 if (name == "conversation.compact")
@@ -132,10 +180,7 @@ public sealed partial class OmniServer
                     {
                         if (_lastSessionId is { } activeImportSession)
                         {
-                            var events = _store.ReadFrom(activeImportSession, 1).Select(_codecs.Decode).ToArray();
-                            var closed = events.Select(payload => payload switch { TurnCompleted completed => completed.TurnId,
-                                TurnAbandoned abandoned => abandoned.TurnId, _ => null }).Where(turn => turn is not null).ToHashSet();
-                            if (events.OfType<TurnStarted>().Any(turn => !closed.Contains(turn.TurnId)))
+                            if (ConversationCommandHasActiveWork(activeImportSession, name))
                                 return new(command.MessageId, "busy", "shell.conversation.busy",
                                     RuntimeCommandOutcome.Deferred("active_turn"));
                         }

@@ -4832,6 +4832,7 @@ public sealed partial class OmniServer : IOmniClient, ITrustedUserActionClient
         bool waitForCapacity = false, ExplorerTurn? activeTurn = null, LaneId? activeLane = null)
     {
         ArgumentNullException.ThrowIfNull(execute);
+        using var conversationExecution = BeginConversationExecution();
         var ambientCommand = CausationScope.Current as CommandCausation;
         var commandId = ambientCommand?.CommandId ?? CommandId.New();
         var messageId = commandId.Value.ToString();
