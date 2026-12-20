@@ -175,26 +175,38 @@ public sealed partial class TuiWiringTests
         Assert.Equal(before, fx.Server.AcquireStore().CurrentSequence(current));
     });
 
-    [Fact]
-    public void SessionOpening_durable_open_turn_blocks_new_but_explicit_continue_preserves_turn() => RunTuiTest(fx =>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SessionOpening_recovered_turn_allows_new_or_resume_without_discarding_pending_work(bool resumeOther) => RunTuiTest(fx =>
     {
         var current = fx.Server.LastSessionId()!;
+        CommandAck Select(string name, string? session = null) => fx.Server.SendUserAction(
+            WireEnvelope.Command(Ids.NewV7(), "{" + JsonObj.Field("cmd", name)
+                + (session is null ? "" : "," + JsonObj.Field("sessionId", session)) + "}"), CancellationToken.None);
+        Assert.Equal("ok", Select("conversation.new").Status);
+        var other = fx.Server.LastSessionId()!;
+        Assert.Equal("ok", Select("conversation.resume", current.ToString()).Status);
         var lane = fx.Decoded<LaneCreated>().First().LaneId;
         var turn = TurnId.New();
         new EventStream(fx.Server.AcquireStore(), fx.Server.AcquireCodecs(), current).Append(new TurnStarted(turn, lane));
         var before = fx.Server.AcquireStore().CurrentSequence(current);
         fx.StartTui(selectConversationOnOpen: true);
         fx.Wait(() => fx.App.Overlay?.Id == "conversation-selector", "opening choice visible");
-        ClickId(fx, "conversation-new");
-        fx.Wait(() => fx.Read(() => Descendants(fx.App.Overlay!).OfType<Label>().Single(view => view.Id == "conversation-notice").Text.Length > 0), "active turn rejection shown");
-        Assert.True(fx.Read(() => fx.App.ConversationSelectionPending));
-        Assert.Equal(current, fx.Server.LastSessionId());
+        if (resumeOther)
+        {
+            var rows = ConversationJson.Decode(fx.Server.Query("conversations", CancellationToken.None)!.Json)!.Conversations.ToArray();
+            fx.Invoke(() => Descendants(fx.App.Overlay!).OfType<ListView>().Single().SelectedItem =
+                Array.FindIndex(rows, row => row.Id == other.ToString()));
+        }
+        ClickId(fx, resumeOther ? "conversation-open" : "conversation-new");
+        fx.Wait(() => !fx.App.ConversationSelectionPending && fx.App.Overlay is null, "choose a conversation despite an unfinished recovered turn");
+        Assert.NotEqual(current, fx.Server.LastSessionId());
+        if (resumeOther) Assert.Equal(other, fx.Server.LastSessionId());
         Assert.Equal(before, fx.Server.AcquireStore().CurrentSequence(current));
-        ClickId(fx, "conversation-continue-last");
-        fx.Wait(() => !fx.App.ConversationSelectionPending, "continue existing recovered turn is presentation only");
-        Assert.Equal(before, fx.Server.AcquireStore().CurrentSequence(current));
-        Assert.Contains(fx.Decoded<TurnStarted>(), item => item.TurnId == turn);
-        Assert.DoesNotContain(fx.Decoded<TurnCompleted>(), item => item.TurnId == turn);
-        Assert.DoesNotContain(fx.Decoded<TurnAbandoned>(), item => item.TurnId == turn);
+        var recoveredEvents = fx.Server.AcquireStore().ReadFrom(current, 1).Select(fx.Server.AcquireCodecs().Decode).ToArray();
+        Assert.Contains(recoveredEvents.OfType<TurnStarted>(), item => item.TurnId == turn);
+        Assert.DoesNotContain(recoveredEvents.OfType<TurnCompleted>(), item => item.TurnId == turn);
+        Assert.DoesNotContain(recoveredEvents.OfType<TurnAbandoned>(), item => item.TurnId == turn);
     });
 }

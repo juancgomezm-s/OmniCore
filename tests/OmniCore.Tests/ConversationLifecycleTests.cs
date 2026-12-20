@@ -138,7 +138,7 @@ public sealed class ConversationLifecycleTests
     }
 
     [Fact]
-    public void Switching_or_compacting_cannot_interrupt_an_open_model_turn()
+    public void Compacting_still_rejects_an_unfinished_turn_without_rewriting_it()
     {
         WithHistory((server, store, codecs, artifacts, opened, turn, requests) =>
         {
@@ -146,10 +146,131 @@ public sealed class ConversationLifecycleTests
             using var execution = ExecutionScope.Begin(new(opened.RunId, opened.RootTask, opened.RootLane));
             new EventStream(store, codecs, opened.SessionId).Append(new TurnStarted(TurnId.New(), opened.RootLane));
             var sequence = store.CurrentSequence(opened.SessionId);
-            Assert.Equal("busy", Command(server, "conversation.new").Status);
             Assert.Equal("busy", Command(server, "conversation.compact").Status);
             Assert.Equal(opened.SessionId, server.LastSessionId()); Assert.Equal(sequence, store.CurrentSequence(opened.SessionId));
         });
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Recovered_turn_can_be_left_and_resumed_without_closing_or_replaying_it(bool modelStepOpen)
+    {
+        WithHistory((server, store, codecs, artifacts, opened, turn, requests) =>
+        {
+            Assert.Equal("ok", Command(server, "conversation.new").Status);
+            var other = server.LastSessionId()!;
+            Assert.Equal("ok", Command(server, "conversation.resume", opened.SessionId.ToString()).Status);
+            var pending = TurnId.New();
+            using (ExecutionScope.Begin(new(opened.RunId, opened.RootTask, opened.RootLane)))
+            {
+                var stream = new EventStream(store, codecs, opened.SessionId);
+                stream.Append(new TurnStarted(pending, opened.RootLane));
+                if (modelStepOpen) stream.Append(new ModelStepStarted(pending, 0, "scripted", 600,
+                    "Direct", null, null, null));
+            }
+            var sequence = store.CurrentSequence(opened.SessionId);
+            Assert.Equal("ok", Command(server, "conversation.resume", other.ToString()).Status);
+            Assert.Equal(other, server.LastSessionId());
+            Assert.Equal(sequence, store.CurrentSequence(opened.SessionId));
+            Assert.Equal("ok", Command(server, "conversation.resume", opened.SessionId.ToString()).Status);
+            Assert.Equal("ok", Command(server, "conversation.new").Status);
+            Assert.NotEqual(opened.SessionId, server.LastSessionId());
+            Assert.Equal(sequence, store.CurrentSequence(opened.SessionId));
+            Assert.Empty(requests);
+            Assert.DoesNotContain(store.ReadFrom(opened.SessionId, 1).Select(codecs.Decode),
+                item => item is TurnCompleted completed && completed.TurnId == pending
+                    || item is TurnAbandoned abandoned && abandoned.TurnId == pending);
+        });
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Actual_execution_blocks_navigation_and_releases_it_after_success_or_failure(bool fail)
+    {
+        WithHistory((server, store, codecs, artifacts, opened, turn, requests) =>
+        {
+            Assert.Equal("ok", Command(server, "conversation.resume", opened.SessionId.ToString()).Status);
+            using var entered = new ManualResetEventSlim();
+            using var release = new ManualResetEventSlim();
+            var execution = System.Threading.Tasks.Task.Run(() => server.ExecuteExplorerTurn(opened.SessionId, opened.RunId, token =>
+            {
+                entered.Set();
+                Assert.True(release.Wait(TimeSpan.FromSeconds(20), token));
+                if (fail)
+                {
+                    using var scope = ExecutionScope.Begin(new(opened.RunId, opened.RootTask, opened.RootLane));
+                    new EventStream(store, codecs, opened.SessionId).Append(new TurnStarted(TurnId.New(), opened.RootLane));
+                    throw new InvalidOperationException("bounded execution failure");
+                }
+                return turn.Ask("answer", "Answer directly.", opened.SessionId, opened.RunId,
+                    opened.RootLane, "", token);
+            }, CancellationToken.None));
+            try
+            {
+                Assert.True(entered.Wait(TimeSpan.FromSeconds(20)));
+                var sequence = store.CurrentSequence(opened.SessionId);
+                Assert.Equal("busy", Command(server, "conversation.new").Status);
+                Assert.Equal("busy", Command(server, "conversation.resume", opened.SessionId.ToString()).Status);
+                Assert.Equal("busy", Command(server, "conversation.compact").Status);
+                Assert.Equal(sequence, store.CurrentSequence(opened.SessionId));
+            }
+            finally { release.Set(); }
+            var result = execution.GetAwaiter().GetResult();
+            if (fail) Assert.NotNull(result.Failure);
+            else Assert.Equal(StopReason.EndTurn, result.Result!.StopReason);
+            var finishedSequence = store.CurrentSequence(opened.SessionId);
+            Assert.Equal("ok", Command(server, "conversation.new").Status);
+            Assert.Equal(finishedSequence, store.CurrentSequence(opened.SessionId));
+        });
+    }
+
+    [Fact]
+    public void Recovered_navigation_does_not_take_another_Hosts_writer_and_works_after_it_exits()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "omni-conversation-recovery-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        var journal = Path.Combine(root, "journal.db");
+        var pointer = Path.Combine(root, "last-run");
+        var codecs = EventCodecs.Create();
+        OmniServer Open(SqliteEventStore store) => new(store, codecs, new InMemoryAuditSink(), pointer,
+            artifacts: new FileArtifactStore(root), platformPathsFactory: () => new Paths(root));
+        try
+        {
+            using var observerStore = new SqliteEventStore(journal);
+            SessionId original;
+            long sequence;
+            OmniServer observer;
+            using (var writerStore = new SqliteEventStore(journal))
+            {
+                var writer = Open(writerStore);
+                Assert.Equal("ok", Command(writer, "conversation.new").Status);
+                original = writer.LastSessionId()!;
+                var run = TestRun.Open(writerStore, original);
+                Assert.Equal("ok", Command(writer, "conversation.resume", original.ToString()).Status);
+                using (ExecutionScope.Begin(new(run.RunId, run.RootTask, run.RootLane)))
+                    new EventStream(writerStore, codecs, original).Append(new TurnStarted(TurnId.New(), run.RootLane));
+                sequence = writerStore.CurrentSequence(original);
+                observer = Open(observerStore);
+                var rejected = Command(observer, "conversation.new");
+                Assert.Equal("busy", rejected.Status);
+                Assert.Equal("session_writer_owned", rejected.Error);
+                Assert.Equal(original, observer.LastSessionId());
+                Assert.Equal(sequence, writerStore.CurrentSequence(original));
+            }
+            Assert.Equal("ok", Command(observer, "conversation.new").Status);
+            Assert.NotEqual(original, observer.LastSessionId());
+            Assert.Equal(sequence, observerStore.CurrentSequence(original));
+            Assert.Equal("ok", Command(observer, "conversation.resume", original.ToString()).Status);
+            Assert.Equal(original, observer.LastSessionId());
+            Assert.Equal(sequence, observerStore.CurrentSequence(original));
+        }
+        finally
+        {
+            Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+            Directory.Delete(root, recursive: true);
+        }
     }
 
     [Theory]
