@@ -3,7 +3,7 @@ name: desktop-control
 description: Controla aplicaciones Windows con accesibilidad, menús, teclado, ratón, formularios por lote y capturas si el modelo admite imágenes.
 ---
 
-# OmniDesktop Control 0.7.25
+# OmniDesktop Control 0.7.27
 
 Responde en el idioma del usuario y conserva las etiquetas de pantalla. Usa la
 herramienta `desktop.control` del Host; la skill se activa para tareas de
@@ -22,6 +22,8 @@ Llama con `{"operation":"<nombre>","arguments":{...}}`.
    ```json
    {"operation":"execute_form","arguments":{"window":{"id":"ID","pid":123,"identity":"TOKEN"},"form":[{"name":"Cliente","control_type":"Edit","value":"123456"},{"name":"Región","control_type":"ComboBox","option":"Norte","wait_until":{"name":"Centro","enabled":true},"wait_timeout_ms":3000},{"name":"Centro","control_type":"ComboBox","option":"Monterrey"},{"name":"Saldo","control_type":"Edit"}]}}
    ```
+   Al escribir en formularios grandes, si ya conoces un grupo pequeño, visible y único, usa `"within_ref":{"name":"Envío","control_type":"Group"}` en cada campo de ese grupo. Se fija al iniciar el lote y se comprueba hasta la lectura final. Omítela en lecturas simples o si desconoces el nombre y tipo exactos. No la combines con `within`. Si cambia el grupo, revisa el avance antes de continuar.
+
    Admite 1–48 campos únicos; `within` acota etiquetas repetidas por nombre y
    tipo del contenedor. Incluye `value` (texto, hasta 256 caracteres),
    `option` (etiqueta exacta), o solamente el selector para leer. Las escrituras

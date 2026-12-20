@@ -112,6 +112,11 @@ impl Worker {
 
     pub(crate) fn call(&mut self, kind: &str, data: Value) -> Result<Value> {
         operation::check()?;
+        let wait_limit = if kind == "form_wait_hint" {
+            Duration::from_millis(data["budget_ms"].as_u64().unwrap_or(0).min(180) + 250)
+        } else {
+            MAX_WAIT
+        };
         self.request += 1;
         let mut bytes = serde_json::to_vec(&json!({"id":self.request,"kind":kind,"data":data}))
             .map_err(|_| failure("No se pudo serializar la solicitud UIA."))?;
@@ -137,7 +142,7 @@ impl Worker {
             let wait = operation::span("worker.io_wait");
             let raw = loop {
                 indicator::check()?;
-                if started.elapsed() >= MAX_WAIT {
+                if started.elapsed() >= wait_limit {
                     return Err(Error::new("UIA_HOST_TIMEOUT", "El host UIA no respondió y se cerró.")
                         .context(json!({"automatic_retry":false,"action_may_have_completed":kind=="uia_action"})));
                 }

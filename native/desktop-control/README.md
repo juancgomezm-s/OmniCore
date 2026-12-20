@@ -92,6 +92,24 @@ el ámbito de las referencias reutilizadas antes de escribir. Si aparece un
 homónimo, renueva la observación y detiene la escritura ambigua. Las acciones
 individuales también observan el teclado y preservan la cancelación del banner.
 
+En 0.7.27 cada entrada de `form` admite una referencia opcional, por ejemplo
+`{"name":"Ciudad","control_type":"Edit","within_ref":{"name":"Envío","control_type":"Group"},"value":"Puebla"}`.
+El nombre y tipo del grupo deben identificar un único contenedor visible,
+habilitado y accesible desde la primera observación. El motor fija su proceso
+y la ruta de identificadores UIA hasta la ventana durante esa llamada.
+Comprueba en vivo el grupo y la unicidad del campo dentro de él al actuar.
+Cada observación completa, incluidas las esperas y la lectura final, vuelve
+a exigir un grupo único con esa identidad. Un cambio puede detener el lote
+después de escrituras válidas. Revisa el progreso antes de continuar.
+`within_ref` y `within` se excluyen. El modo sin referencias conserva su búsqueda
+habitual. La respuesta omite la referencia en éxitos con nombre único.
+
+En 0.7.26, los selectores tipados se comprueban en vivo con una búsqueda
+limitada al tipo y una comparación de nombres normalizados. Las consultas
+agrupan propiedades de hijos de ControlView. Los sondeos de una dependencia
+son sólo indicios: una observación completa confirma siempre la condición y
+la escritura reutilizada comprueba nuevamente la unicidad del selector.
+
 Durante `execute_form` el observador de entrada cancela con una tecla ajena. El
 ratón no cancela. Como Windows puede intercalar un movimiento ajeno entre el
 movimiento y la pulsación propios, el observador retiene el ratón mientras dura un

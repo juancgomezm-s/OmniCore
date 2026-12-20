@@ -112,16 +112,17 @@ pub(crate) fn project(state: &mut Value, find: &Value) {
         .as_array()
         .map_or(&[][..], Vec::as_slice);
     let label = name(&find["name"]).unwrap();
-    let within = name(&find["within"]["name"]);
+    let scope = find.get("within_ref").unwrap_or(&find["within"]);
+    let within = name(&scope["name"]);
     let window = &state["window"]["bounds"];
     let mut count = 0;
     let mut matches = Vec::new();
     for row in rows {
         if row["offscreen"] != false
             || !matches_label(row, &label, find["control_type"].as_str())
-            || within.as_deref().is_some_and(|label| {
-                !inside(rows, row, label, find["within"]["control_type"].as_str())
-            })
+            || within
+                .as_deref()
+                .is_some_and(|label| !inside(rows, row, label, scope["control_type"].as_str()))
             || find["enabled"]
                 .as_bool()
                 .is_some_and(|enabled| row["enabled"].as_bool() != Some(enabled))
@@ -172,7 +173,7 @@ pub(crate) fn project(state: &mut Value, find: &Value) {
 
 pub(crate) fn selector(field: &Value) -> Value {
     let mut query = json!({"name":field["name"]});
-    for key in ["control_type", "within"] {
+    for key in ["control_type", "within", "within_ref"] {
         if let Some(value) = field.get(key) {
             query[key] = value.clone();
         }
@@ -191,6 +192,7 @@ pub(crate) fn validate_form(p: &Value) -> Result<&[Value]> {
         "name",
         "control_type",
         "within",
+        "within_ref",
         "value",
         "option",
         "wait_until",
@@ -215,12 +217,16 @@ pub(crate) fn validate_form(p: &Value) -> Result<&[Value]> {
         {
             return Err(invalid());
         }
+        if !crate::form_scopes::valid(field) {
+            return Err(invalid());
+        }
+        let scope = field.get("within_ref").unwrap_or(&field["within"]);
         validate(&selector(field))?;
         let key = [
             &field["name"],
             &field["control_type"],
-            &field["within"]["name"],
-            &field["within"]["control_type"],
+            &scope["name"],
+            &scope["control_type"],
         ]
         .map(|v| v.as_str().unwrap_or("").trim().to_lowercase());
         if !keys.insert(key) {

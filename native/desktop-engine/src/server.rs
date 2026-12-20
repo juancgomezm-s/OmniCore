@@ -265,6 +265,7 @@ impl Server {
             "accessibility" => "worker.uia",
             "focus" => "worker.focus",
             "uia_action" => "worker.uia_action",
+            "form_wait_hint" => "worker.form_wait_hint",
             _ => "worker.menu",
         });
         let mut host = self.uia_host.borrow_mut();
@@ -517,6 +518,7 @@ impl Server {
     }
     fn execute_form(&mut self, p: &Value) -> Result<Value> {
         let fields = crate::forms::validate_form(p)?;
+        let mut scopes = crate::form_scopes::Bindings::new(fields);
         let writes = fields
             .iter()
             .any(|f| f.get("value").is_some() || f.get("option").is_some());
@@ -574,7 +576,7 @@ impl Server {
                     }
                     let reused = view.is_some();
                     if !reused {
-                        view = Some(self.observe_form(h, current, &selectors)?);
+                        view = Some(self.observe_form(&mut scopes, h, current, &selectors)?);
                     }
                     let mut find = view.clone().unwrap();
                     crate::forms::project(&mut find, &active);
@@ -591,10 +593,13 @@ impl Server {
                     let mut action = json!({"window":window,"observation_id":find["observation_id"],
                         "element_index":find["matches"][0]["element_index"]});
                     action[property] = field[property].clone();
-                    if reused && method == "set_value" {
-                        action["form_selector"] = active.clone();
+                    let pending =
+                        scopes.pending(view.as_ref().unwrap(), &action["element_index"])?;
+                    if active.get("within_ref").is_some() || reused && method == "set_value" {
+                        action["form_selector"] = scopes.selector(&active)?;
                     }
                     let Err(error) = self.call(method, &action) else {
+                        scopes.complete(pending);
                         break;
                     };
                     // Only a rejection before acting may be resolved again.
@@ -632,10 +637,21 @@ impl Server {
                     let mut queries = selectors.clone();
                     queries.push(wait.clone());
                     let started = Instant::now();
+                    if self.persistent_uia
+                        && wait["enabled"].is_boolean()
+                        && budget.as_millis() >= 750
+                    {
+                        let _ = self.uia(
+                            "form_wait_hint",
+                            json!({"hwnd":h,"condition":wait,
+                            "budget_ms":(budget.as_millis()/4).min(180) as u64}),
+                        );
+                        crate::indicator::check()?;
+                    }
                     loop {
                         crate::indicator::check()?;
                         let (_, current) = self.resolve(&json!({"window":window}))?;
-                        let state = self.observe_form(h, current, &queries)?;
+                        let state = self.observe_form(&mut scopes, h, current, &queries)?;
                         let mut find = state.clone();
                         crate::forms::project(&mut find, wait);
                         if find["matched"] == true {
@@ -667,13 +683,14 @@ impl Server {
                     q
                 })
                 .collect();
-            let state = self.observe_form(h, current, &queries)?;
+            let state = self.observe_form(&mut scopes, h, current, &queries)?;
             let mut proof = Vec::with_capacity(fields.len());
             for (field, query) in fields.iter().zip(&queries) {
                 let mut finding = state.clone();
                 crate::forms::project(&mut finding, query);
                 proof.push(crate::forms::proof(field, &finding));
             }
+            crate::form_scopes::compact(&mut proof);
             let verified = proof.iter().filter(|f| f.get("status").is_none()).count();
             Ok(
                 json!({"verified":verified == fields.len(),"verified_fields":verified,"fields":proof,
@@ -693,12 +710,20 @@ impl Server {
             error
         })
     }
-    fn observe_form(&mut self, h: isize, w: Value, queries: &[Value]) -> Result<Value> {
-        self.observe(
+    fn observe_form(
+        &mut self,
+        scopes: &mut crate::form_scopes::Bindings,
+        h: isize,
+        w: Value,
+        queries: &[Value],
+    ) -> Result<Value> {
+        let state = self.observe(
             h,
             w,
-            &json!({"include_text":true,"max_elements":500,"lookup_queries":queries}),
-        )
+            &json!({"include_text":true,"max_elements":500,"lookup_queries":queries,"form_lookup":true,"scope_types":scopes.types()}),
+        )?;
+        scopes.observe(&state)?;
+        Ok(state)
     }
     fn state(&mut self, p: &Value) -> Result<Value> {
         let (h, w) = self.resolve(p)?;
@@ -826,6 +851,8 @@ impl Server {
                         && serde_json::to_vec(queries).is_ok_and(|data| data.len() <= 48 * 1024)
                     {
                         inspection["lookup_queries"] = json!(queries);
+                        inspection["form_lookup"] = json!(p["form_lookup"] == true);
+                        inspection["scope_types"] = p["scope_types"].clone();
                     }
                     self.uia("accessibility", inspection)?
                 }
@@ -946,7 +973,7 @@ impl Server {
         crate::indicator::check()?;
         match method {
             "capabilities" => Ok(
-                json!({"protocol":"ndjson-v2-independent","implementation":"rust","product":"OmniDesktop Control","input_enabled":self.allow_input,"activation_fallback":"task_switcher","task_switcher_ocr":self.switcher_ocr,"observation_ttl_seconds":self.ttl,"capture_backend":"wgc","capture_backends":["wgc","printwindow"],"engine_version":env!("CARGO_PKG_VERSION"),"capture_scope":"window-only","activity_indicator":"topmost-window-frame","cancellation":["button","Escape"],"accessibility_backend":"Microsoft UI Automation","input_backend":"SendInput","compact_find":true,"persistent_uia":self.persistent_uia,"incremental_uia":self.persistent_uia,"form_max_fields":48,"screenshot_region":true,"methods":["list_windows","get_window","activate_window","get_window_state","click","scroll","drag","type_text","press_key","invoke","set_value","select_option","execute_form"]}),
+                json!({"protocol":"ndjson-v2-independent","implementation":"rust","product":"OmniDesktop Control","input_enabled":self.allow_input,"activation_fallback":"task_switcher","task_switcher_ocr":self.switcher_ocr,"observation_ttl_seconds":self.ttl,"capture_backend":"wgc","capture_backends":["wgc","printwindow"],"engine_version":env!("CARGO_PKG_VERSION"),"capture_scope":"window-only","activity_indicator":"topmost-window-frame","cancellation":["button","Escape"],"accessibility_backend":"Microsoft UI Automation","input_backend":"SendInput","compact_find":true,"persistent_uia":self.persistent_uia,"incremental_uia":self.persistent_uia,"form_max_fields":48,"form_within_ref":true,"screenshot_region":true,"methods":["list_windows","get_window","activate_window","get_window_state","click","scroll","drag","type_text","press_key","invoke","set_value","select_option","execute_form"]}),
             ),
             "list_windows" => {
                 let hidden = boolean(p, "include_hidden", false)?;
@@ -1143,7 +1170,7 @@ impl Server {
                     json!({"hwnd":h,"identity":native::identity(&w)?,"element":element,"operation":method,
                         "value":p.get("value"),"option":p.get("option"),"allow_owned_popups":self.allow_owned_popups,
                         "observation_id":p["observation_id"],"refresh_expired":o.created.elapsed().as_secs_f64()>o.ttl,
-                        "retain_registry":retain,"form_selector":p.get("form_selector").filter(|_| retain)}),
+                        "retain_registry":retain,"form_selector":p.get("form_selector").filter(|s| retain || s["pinned_path"].is_array()),"form_hint":self.retain_writes}),
                 );
                 if !retain || result.is_err() {
                     self.invalidate(w["id"].as_str().unwrap());
@@ -1217,6 +1244,12 @@ impl Server {
                 let _input = (self.allow_input && mutates)
                     .then(crate::user_input::Scope::enter)
                     .transpose()?;
+                if r["params"].get("form_selector").is_some() {
+                    return Err(Error::new(
+                        "INVALID_PARAMS",
+                        "form_selector es de uso interno.",
+                    ));
+                }
                 self.call(method, r.get("params").unwrap_or(&json!({})))
             })()
         };

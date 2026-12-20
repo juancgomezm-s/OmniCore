@@ -2,6 +2,7 @@ mod accessibility;
 mod capture;
 pub mod capture_wgc;
 mod choices;
+pub mod form_scopes;
 mod forms;
 mod indicator;
 mod input;

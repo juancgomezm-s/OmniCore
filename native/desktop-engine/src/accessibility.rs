@@ -33,12 +33,14 @@ struct Registry {
     pid: i32,
     created: Instant,
     entries: HashMap<u64, IUIAutomationElement>,
+    wait_hints: Vec<(String, i32, u64, bool)>,
 }
 
 /// All COM objects are confined to the worker's single MTA thread. Drop the
 /// element registry and automation object before uninitializing COM.
 pub(crate) struct Context {
     registry: Option<Registry>,
+    hint_registry: Option<Registry>,
     automation: IUIAutomation,
     _apartment: Apartment,
     registry_hit: bool,
@@ -55,6 +57,7 @@ impl Context {
                 .map_err(|_| Error::new("UIA_FAILED", "No se pudo iniciar UI Automation."))?;
             Ok(Self {
                 registry: None,
+                hint_registry: None,
                 automation,
                 _apartment: apartment,
                 registry_hit: false,
@@ -70,6 +73,7 @@ impl Context {
             "focus" => focused(data, &self.automation),
             "menu" => menu_snapshot(data, &self.automation),
             "uia_action" => action(data, self),
+            "form_wait_hint" => form_wait_hint(data, self),
             _ => Err(Error::new("INVALID_PARAMS", "Operación UIA desconocida.")),
         }
     }
@@ -196,7 +200,38 @@ fn snapshot(data: &Value, context: &mut Context) -> Result<Value> {
         let lookup = data["lookup_queries"]
             .as_array()
             .filter(|_| tree_key.is_some());
+        let scopes = data["scope_types"].as_array().filter(|a| !a.is_empty());
         let mut lookup_reads = 0;
+        let pid = native::pid(h) as i32;
+        // Read the direct children in ControlView together. BuildUpdatedCache
+        // applies TreeFilter to the cached view, including controls under raw
+        // intermediate nodes. Never materialize the full subtree.
+        let child_cache = if lookup.is_some() && data["form_lookup"] == true {
+            (|| {
+                let request = automation.CreateCacheRequest().ok()?;
+                for property in [
+                    UIA_ControlTypePropertyId,
+                    UIA_BoundingRectanglePropertyId,
+                    UIA_HasKeyboardFocusPropertyId,
+                    UIA_IsEnabledPropertyId,
+                    UIA_IsOffscreenPropertyId,
+                    UIA_AccessKeyPropertyId,
+                    UIA_AcceleratorKeyPropertyId,
+                    UIA_NativeWindowHandlePropertyId,
+                ] {
+                    request.AddProperty(property).ok()?;
+                }
+                request
+                    .SetTreeScope(TreeScope(TreeScope_Element.0 | TreeScope_Children.0))
+                    .ok()?;
+                request
+                    .SetTreeFilter(&automation.ControlViewCondition().ok()?)
+                    .ok()?;
+                Some(request)
+            })()
+        } else {
+            None
+        };
         // Batch property retrieval at each tree navigation boundary. Full mode
         // preserves live pattern access and RuntimeIds needed by action checks.
         // Opt-in until provider-specific benchmarks justify a default. The
@@ -238,7 +273,6 @@ fn snapshot(data: &Value, context: &mut Context) -> Result<Value> {
                 "No se pudo recorrer el árbol de accesibilidad.",
             )
         })?;
-        let pid = native::pid(h) as i32;
         // Only actionable snapshots have an observation ID. Unscoped
         // diagnostics and task-switcher reads never create registered handles.
         let mut registry = data["observation_id"].as_str().map(|id| Registry {
@@ -247,9 +281,10 @@ fn snapshot(data: &Value, context: &mut Context) -> Result<Value> {
             pid,
             created: Instant::now(),
             entries: HashMap::with_capacity(maximum),
+            wait_hints: Vec::new(),
         });
         let menu_metadata = crate::windowing::menu_items(h);
-        let mut stack = vec![(root, 0usize, None::<usize>)];
+        let mut stack = vec![(root, 0usize, None::<usize>, false)];
         let mut elements = Vec::new();
         let mut lines = Vec::new();
         let mut document = String::new();
@@ -258,7 +293,7 @@ fn snapshot(data: &Value, context: &mut Context) -> Result<Value> {
         let mut truncated = false;
         let mut redacted = 0;
         let mut examined = 0;
-        while let Some((element, depth, parent)) = stack.pop() {
+        while let Some((element, depth, parent, properties_cached)) = stack.pop() {
             examined += 1;
             if examined > 2000 || elements.len() >= maximum {
                 truncated = true;
@@ -270,9 +305,38 @@ fn snapshot(data: &Value, context: &mut Context) -> Result<Value> {
             let password = element.CurrentIsPassword().ok().map(|v| v.as_bool());
             let sensitive = password != Some(false);
             let index = elements.len();
+            let control = property(
+                properties_cached || cache.is_some(),
+                || element.CachedControlType(),
+                || element.CurrentControlType(),
+            )
+            .map(|id| id.0)
+            .unwrap_or(0);
+            let focus = property(
+                properties_cached || cache.is_some(),
+                || element.CachedHasKeyboardFocus(),
+                || element.CurrentHasKeyboardFocus(),
+            )
+            .map(|b| b.as_bool())
+            .unwrap_or(false);
+            let relevant_name = data["form_lookup"] != true
+                || scopes.is_some_and(|types| types.iter().any(|t| t == control))
+                || focus
+                || control == 50011
+                || lookup.is_none_or(|queries| {
+                    queries.iter().any(|query| {
+                        query["control_type"].as_str().is_none_or(|kind| {
+                            form_control_type_id(kind).is_none_or(|id| id == control)
+                        }) || query.get("within").is_some_and(|scope| {
+                            scope["control_type"].as_str().is_none_or(|kind| {
+                                form_control_type_id(kind).is_none_or(|id| id == control)
+                            })
+                        })
+                    })
+                });
             let name = if sensitive {
                 "[redacted]".to_string()
-            } else {
+            } else if relevant_name {
                 limit(
                     element
                         .CurrentName()
@@ -280,14 +344,9 @@ fn snapshot(data: &Value, context: &mut Context) -> Result<Value> {
                         .unwrap_or_default(),
                     512,
                 )
+            } else {
+                String::new()
             };
-            let control = property(
-                cache.is_some(),
-                || element.CachedControlType(),
-                || element.CurrentControlType(),
-            )
-            .map(|id| id.0)
-            .unwrap_or(0);
             let normalized_name = name.trim().to_lowercase();
             let matches_name = |q: &Value| {
                 q["name"].as_str().is_none_or(|query| {
@@ -304,23 +363,18 @@ fn snapshot(data: &Value, context: &mut Context) -> Result<Value> {
             });
             let menu_or_full = control == 50011 || lookup.is_none();
             let bounds = property(
-                cache.is_some(),
+                properties_cached || cache.is_some(),
                 || element.CachedBoundingRectangle(),
                 || element.CurrentBoundingRectangle(),
             )
             .ok()
             .map(|r| json!({"x":r.left,"y":r.top,"width":r.right-r.left,"height":r.bottom-r.top}));
-            let focus = property(
-                cache.is_some(),
-                || element.CachedHasKeyboardFocus(),
-                || element.CurrentHasKeyboardFocus(),
-            )
-            .map(|b| b.as_bool())
-            .unwrap_or(false);
             // Nonmatching rows still contribute topology, privacy, focus and
             // clipping. Only matching rows can become actionable references.
-            let ids = lookup_candidate.then(|| runtime_id(&element)).flatten();
-            let mut record = json!({"index":index,"parent_index":parent,"depth":depth,"name":name,"control_type_id":control,"bounds":bounds,"runtime_id":ids,"is_password":password,"process_id":pid,"has_keyboard_focus":focus,"enabled":property(cache.is_some(), ||element.CachedIsEnabled(), ||element.CurrentIsEnabled()).map(|b|b.as_bool()).unwrap_or(false),"offscreen":property(cache.is_some(), ||element.CachedIsOffscreen(), ||element.CurrentIsOffscreen()).map(|b|b.as_bool()).unwrap_or(true)});
+            let ids = (lookup_candidate || scopes.is_some())
+                .then(|| runtime_id(&element))
+                .flatten();
+            let mut record = json!({"index":index,"parent_index":parent,"depth":depth,"name":name,"control_type_id":control,"bounds":bounds,"runtime_id":ids,"is_password":password,"process_id":pid,"has_keyboard_focus":focus,"enabled":property(properties_cached || cache.is_some(), ||element.CachedIsEnabled(), ||element.CurrentIsEnabled()).map(|b|b.as_bool()).unwrap_or(false),"offscreen":property(properties_cached || cache.is_some(), ||element.CachedIsOffscreen(), ||element.CurrentIsOffscreen()).map(|b|b.as_bool()).unwrap_or(true)});
             if data["task_switcher_title"].as_str() == Some(name.as_str())
                 && matches!(control, 50007 | 50019 | 50029)
                 && record["enabled"] == true
@@ -338,7 +392,7 @@ fn snapshot(data: &Value, context: &mut Context) -> Result<Value> {
                 String::new()
             } else {
                 property(
-                    cache.is_some(),
+                    properties_cached || cache.is_some(),
                     || element.CachedAccessKey(),
                     || element.CurrentAccessKey(),
                 )
@@ -349,7 +403,7 @@ fn snapshot(data: &Value, context: &mut Context) -> Result<Value> {
                 String::new()
             } else {
                 property(
-                    cache.is_some(),
+                    properties_cached || cache.is_some(),
                     || element.CachedAcceleratorKey(),
                     || element.CurrentAcceleratorKey(),
                 )
@@ -358,7 +412,7 @@ fn snapshot(data: &Value, context: &mut Context) -> Result<Value> {
             });
             record["native_hwnd"] = json!(if menu_or_full {
                 property(
-                    cache.is_some(),
+                    properties_cached || cache.is_some(),
                     || element.CachedNativeWindowHandle(),
                     || element.CurrentNativeWindowHandle(),
                 )
@@ -514,6 +568,14 @@ fn snapshot(data: &Value, context: &mut Context) -> Result<Value> {
                 && let Some(registry) = registry.as_mut()
             {
                 registry.entries.insert(index as u64, element.clone());
+                if data["form_lookup"] == true && lookup.is_some() && record["offscreen"] == false {
+                    registry.wait_hints.push((
+                        normalized_name,
+                        control,
+                        index as u64,
+                        record["enabled"] == true,
+                    ));
+                }
             }
             elements.push(record);
             if sensitive {
@@ -522,6 +584,30 @@ fn snapshot(data: &Value, context: &mut Context) -> Result<Value> {
             if depth >= 16 {
                 truncated = true;
                 continue;
+            }
+            if let Some(request) = child_cache.as_ref() {
+                let next = element
+                    .BuildUpdatedCache(request)
+                    .and_then(|updated| updated.GetCachedChildren());
+                match next {
+                    Ok(children) => {
+                        if let Ok(count) = children.Length() {
+                            if count as usize > maximum {
+                                truncated = true;
+                            }
+                            for i in (0..count.min(maximum as i32)).rev() {
+                                match children.GetElement(i) {
+                                    Ok(child) => stack.push((child, depth + 1, Some(index), true)),
+                                    Err(_) => truncated = true,
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    // UIA returns S_OK and a null child list for a cached leaf.
+                    Err(error) if error.code().0 == 0 => continue,
+                    Err(_) => {}
+                }
             }
             let mut children = Vec::new();
             let first = cache.as_ref().map_or_else(
@@ -554,7 +640,7 @@ fn snapshot(data: &Value, context: &mut Context) -> Result<Value> {
                 }
             }
             for child in children.into_iter().rev() {
-                stack.push((child, depth + 1, Some(index)));
+                stack.push((child, depth + 1, Some(index), cache.is_some()));
             }
         }
         if native::pid(h) as i32 != pid {
@@ -563,6 +649,7 @@ fn snapshot(data: &Value, context: &mut Context) -> Result<Value> {
                 "El proceso cambió durante la consulta de accesibilidad.",
             ));
         }
+        context.hint_registry = None;
         if registry.is_some() {
             context.registry = registry;
         }
@@ -689,10 +776,81 @@ fn registered_element(
 fn action(data: &Value, context: &mut Context) -> Result<Value> {
     let registry = context.registry.take();
     let result = act(data, context, registry.as_ref());
-    if data["retain_registry"] == true && result.is_ok() {
-        context.registry = registry;
+    context.hint_registry = None;
+    if result.is_ok() {
+        if data["retain_registry"] == true {
+            context.registry = registry;
+        } else if data["form_hint"] == true {
+            // A selection invalidates action references. Keep the prior proxy
+            // only as a read-only hint for a dependent control's readiness.
+            context.hint_registry = registry;
+        }
     }
     result
+}
+
+/// A retained proxy can tell us when a previously disabled field is likely
+/// ready. It cannot authorize an action or confirm a condition: the caller
+/// ALWAYS observes the current tree afterwards, even if this hint is positive.
+fn form_wait_hint(data: &Value, context: &Context) -> Result<Value> {
+    use std::time::Duration;
+    let Some(registry) = context.registry.as_ref().or(context.hint_registry.as_ref()) else {
+        return Ok(json!({"hint":"unavailable"}));
+    };
+    let expected = &data["condition"];
+    let Some(name) = expected["name"].as_str() else {
+        return Ok(json!({"hint":"unavailable"}));
+    };
+    let Some(enabled) = expected["enabled"].as_bool() else {
+        return Ok(json!({"hint":"unavailable"}));
+    };
+    if expected.get("within").is_some()
+        || data["hwnd"].as_i64() != Some(registry.window as i64)
+        || native::pid(registry.window) as i32 != registry.pid
+        || registry.created.elapsed().as_secs() >= 120
+    {
+        return Ok(json!({"hint":"unavailable"}));
+    }
+    let label = name.trim().to_lowercase();
+    let kind = expected["control_type"].as_str().map(form_control_type_id);
+    let matches: Vec<_> = registry
+        .wait_hints
+        .iter()
+        .filter(|(candidate, control, _, _)| {
+            *candidate == label && kind.is_none_or(|id| id == Some(*control))
+        })
+        .collect();
+    let [(_, _, index, was_enabled)] = matches.as_slice() else {
+        return Ok(json!({"hint":"unavailable"}));
+    };
+    if *was_enabled == enabled {
+        return Ok(json!({"hint":"probe_now"}));
+    }
+    let Some(element) = registry.entries.get(index) else {
+        return Ok(json!({"hint":"unavailable"}));
+    };
+    let budget = Duration::from_millis(data["budget_ms"].as_u64().unwrap_or(0).min(180));
+    let started = Instant::now();
+    unsafe {
+        if element.CurrentProcessId().ok() != Some(registry.pid)
+            || element.CurrentIsPassword().ok().is_none_or(|v| v.as_bool())
+        {
+            return Ok(json!({"hint":"unavailable"}));
+        }
+        loop {
+            match element.CurrentIsEnabled() {
+                Ok(value) if value.as_bool() == enabled => return Ok(json!({"hint":"ready"})),
+                Err(_) => return Ok(json!({"hint":"unavailable"})),
+                _ => {}
+            }
+            if started.elapsed() >= budget {
+                return Ok(json!({"hint":"probe_now"}));
+            }
+            std::thread::sleep(
+                Duration::from_millis(15).min(budget.saturating_sub(started.elapsed())),
+            );
+        }
+    }
 }
 
 /// The element was rejected before any pattern was invoked, so resolving it
@@ -702,17 +860,7 @@ fn not_started(code: &str, message: &str, mut context: Value) -> Error {
     Error::new(code, message).context(context)
 }
 
-/// A retained form observation proves the identity of a control, but not that
-/// its selector is still unique. Read only the properties needed for matching;
-/// a provider failure forces a fresh observation before any write.
-fn unique_form_selector(
-    automation: &IUIAutomation,
-    root: &IUIAutomationElement,
-    walker: &IUIAutomationTreeWalker,
-    target: &IUIAutomationElement,
-    selector: &Value,
-    pid: i32,
-) -> Option<bool> {
+pub(crate) fn form_control_type_id(kind: &str) -> Option<i32> {
     const TYPES: [&str; 41] = [
         "Button",
         "Calendar",
@@ -756,63 +904,141 @@ fn unique_form_selector(
         "SemanticZoom",
         "AppBar",
     ];
-    let type_id = |kind: &str| {
-        TYPES
-            .iter()
-            .position(|t| t.eq_ignore_ascii_case(kind))
-            .map(|i| 50000 + i as i32)
-    };
+    TYPES
+        .iter()
+        .position(|t| t.eq_ignore_ascii_case(kind))
+        .map(|i| 50000 + i as i32)
+}
+
+/// A retained form observation proves the identity of a control, but not that
+/// its selector is still unique. Read only the properties needed for matching;
+/// a provider failure forces a fresh observation before any write.
+fn unique_form_selector(
+    automation: &IUIAutomation,
+    root: &IUIAutomationElement,
+    walker: &IUIAutomationTreeWalker,
+    target: &IUIAutomationElement,
+    selector: &Value,
+    pid: i32,
+) -> Option<bool> {
     let label = selector["name"].as_str()?.trim().to_lowercase();
     unsafe {
-        let view = automation.ControlViewCondition().ok()?;
-        let condition = if let Some(kind) = selector["control_type"].as_str() {
-            let value = windows::Win32::System::Variant::VARIANT::from(type_id(kind)?);
-            let filter = automation
-                .CreatePropertyCondition(UIA_ControlTypePropertyId, &value)
-                .ok()?;
-            automation.CreateAndCondition(&view, &filter).ok()?
+        let pinned;
+        let (root, search) = if let Some(scope) = selector.get("within_ref") {
+            // Resolve only by walking up from the live target. A replacement
+            // with the same caption elsewhere must never receive the action.
+            let path = selector["pinned_path"].as_array()?;
+            let kind = form_control_type_id(scope["control_type"].as_str()?)?;
+            let name = scope["name"].as_str()?.trim().to_lowercase();
+            let mut node = target.clone();
+            let mut anchor = None;
+            let mut pos = 0;
+            for depth in 0..=16 {
+                if node.CurrentProcessId().ok()? != pid || node.CurrentIsPassword().ok()?.as_bool()
+                {
+                    return None;
+                }
+                let id = json!(runtime_id(&node)?);
+                if depth > 0 && anchor.is_none() && path.first()? == &id {
+                    if node.CurrentControlType().ok()?.0 != kind
+                        || node.CurrentName().ok()?.to_string().trim().to_lowercase() != name
+                        || !node.CurrentIsEnabled().ok()?.as_bool()
+                        || node.CurrentIsOffscreen().ok()?.as_bool()
+                    {
+                        return None;
+                    }
+                    anchor = Some(node.clone());
+                }
+                if anchor.is_some() {
+                    if path.get(pos)? != &id {
+                        return None;
+                    }
+                    pos += 1;
+                }
+                if automation.CompareElements(&node, root).ok()?.as_bool() {
+                    break;
+                }
+                if depth == 16 {
+                    return None;
+                }
+                node = walker.GetParentElement(&node).ok()?;
+            }
+            if pos != path.len() {
+                return None;
+            }
+            pinned = anchor?;
+            (&pinned, TreeScope_Descendants)
         } else {
-            view.clone()
+            (root, TreeScope_Subtree)
         };
-        // Let UIA filter by the label before collecting properties. A
-        // substring condition covers leading/trailing whitespace as well;
-        // the final comparison below still requires the exact normalized name.
-        // Older or incompatible providers fall back to the complete typed search.
-        let label_value = windows::Win32::System::Variant::VARIANT::from(
-            windows::core::BSTR::from(selector["name"].as_str()?.trim()),
-        );
-        let name_condition = automation
-            .CreatePropertyConditionEx(
-                UIA_NamePropertyId,
-                &label_value,
-                PropertyConditionFlags(
-                    PropertyConditionFlags_IgnoreCase.0 | PropertyConditionFlags_MatchSubstring.0,
-                ),
-            )
-            .and_then(|filter| automation.CreateAndCondition(&condition, &filter))
-            .ok();
+        let view = automation.ControlViewCondition().ok()?;
+        let typed = selector["control_type"].as_str().map(form_control_type_id);
+        let (condition, typed_query) = match typed {
+            Some(Some(kind)) => {
+                let value = windows::Win32::System::Variant::VARIANT::from(kind);
+                let type_condition = automation
+                    .CreatePropertyCondition(UIA_ControlTypePropertyId, &value)
+                    .ok()?;
+                let process_condition = automation
+                    .CreatePropertyCondition(
+                        UIA_ProcessIdPropertyId,
+                        &windows::Win32::System::Variant::VARIANT::from(pid),
+                    )
+                    .ok()?;
+                let password_condition = automation
+                    .CreatePropertyCondition(
+                        UIA_IsPasswordPropertyId,
+                        &windows::Win32::System::Variant::VARIANT::from(false),
+                    )
+                    .ok()?;
+                let condition = automation
+                    .CreateAndCondition(&type_condition, &process_condition)
+                    .ok()?;
+                (
+                    automation
+                        .CreateAndCondition(&condition, &password_condition)
+                        .ok()?,
+                    true,
+                )
+            }
+            Some(None) => return None,
+            None => (view.clone(), false),
+        };
+        // A typed search retrieves all controls of that type, avoiding expensive
+        // string comparisons by the provider for every node. Compare the exact
+        // normalized labels locally and validate only their actual matches.
         let cache = automation.CreateCacheRequest().ok()?;
-        for property in [
-            UIA_NamePropertyId,
-            UIA_ProcessIdPropertyId,
-            UIA_IsPasswordPropertyId,
-            UIA_IsOffscreenPropertyId,
-            UIA_IsEnabledPropertyId,
-        ] {
-            cache.AddProperty(property).ok()?;
-        }
+        cache.AddProperty(UIA_NamePropertyId).ok()?;
+        cache.AddProperty(UIA_IsControlElementPropertyId).ok()?;
+        cache.AddProperty(UIA_ProcessIdPropertyId).ok()?;
+        cache.AddProperty(UIA_IsPasswordPropertyId).ok()?;
         cache.SetTreeScope(TreeScope_Element).ok()?;
-        cache.SetTreeFilter(&view).ok()?;
-        let candidates = name_condition
-            .as_ref()
-            .and_then(|filter| {
-                root.FindAllBuildCache(TreeScope_Subtree, filter, &cache)
-                    .ok()
-            })
-            .or_else(|| {
-                root.FindAllBuildCache(TreeScope_Subtree, &condition, &cache)
-                    .ok()
-            })?;
+        cache
+            .SetTreeFilter(&automation.RawViewCondition().ok()?)
+            .ok()?;
+        let candidates = if typed_query {
+            root.FindAllBuildCache(search, &condition, &cache).ok()?
+        } else {
+            // For an untyped selector retain the bounded, normalized name search.
+            let label_value = windows::Win32::System::Variant::VARIANT::from(
+                windows::core::BSTR::from(selector["name"].as_str()?.trim()),
+            );
+            let name_condition = automation
+                .CreatePropertyConditionEx(
+                    UIA_NamePropertyId,
+                    &label_value,
+                    PropertyConditionFlags(
+                        PropertyConditionFlags_IgnoreCase.0
+                            | PropertyConditionFlags_MatchSubstring.0,
+                    ),
+                )
+                .and_then(|filter| automation.CreateAndCondition(&view, &filter))
+                .ok();
+            name_condition
+                .as_ref()
+                .and_then(|filter| root.FindAllBuildCache(search, filter, &cache).ok())
+                .or_else(|| root.FindAllBuildCache(search, &view, &cache).ok())?
+        };
         let count = candidates.Length().ok()?;
         if !(0..=2000).contains(&count) {
             return None;
@@ -820,9 +1046,9 @@ fn unique_form_selector(
         let mut found = false;
         for i in 0..count {
             let candidate = candidates.GetElement(i).ok()?;
-            if candidate.CachedProcessId().ok()? != pid
+            if !candidate.CachedIsControlElement().ok()?.as_bool()
+                || candidate.CachedProcessId().ok()? != pid
                 || candidate.CachedIsPassword().ok()?.as_bool()
-                || candidate.CachedIsOffscreen().ok()?.as_bool()
                 || candidate
                     .CachedName()
                     .ok()?
@@ -833,14 +1059,20 @@ fn unique_form_selector(
             {
                 continue;
             }
+            if candidate.CurrentProcessId().ok()? != pid
+                || candidate.CurrentIsPassword().ok()?.as_bool()
+                || candidate.CurrentIsOffscreen().ok()?.as_bool()
+            {
+                continue;
+            }
             if let Some(enabled) = selector["enabled"].as_bool() {
-                if candidate.CachedIsEnabled().ok()?.as_bool() != enabled {
+                if candidate.CurrentIsEnabled().ok()?.as_bool() != enabled {
                     continue;
                 }
             }
             if let Some(scope) = selector.get("within") {
                 let within = scope["name"].as_str()?.trim().to_lowercase();
-                let scope_type = scope["control_type"].as_str().map(type_id);
+                let scope_type = scope["control_type"].as_str().map(form_control_type_id);
                 let mut parent = candidate.clone();
                 let mut inside = false;
                 for _ in 0..16 {
@@ -1162,6 +1394,23 @@ fn act(data: &Value, context: &mut Context, registry: Option<&Registry>) -> Resu
                         let guarded = || {
                             // The selection may already have expanded or scrolled a list.
                             // Do not advertise that replay is safe after entering it.
+                            if let Some(selector) = data
+                                .get("form_selector")
+                                .filter(|s| s["within_ref"].is_object())
+                                && unique_form_selector(
+                                    a,
+                                    &root,
+                                    &walker,
+                                    &element,
+                                    selector,
+                                    native::pid(h) as i32,
+                                ) != Some(true)
+                            {
+                                return Err(Error::new(
+                                    "FORM_SCOPE_CHANGED",
+                                    "Cambió la lista o su contenedor.",
+                                ));
+                            }
                             validate().map_err(|error| {
                                 let mut value = error.value();
                                 if let Some(context) = value["context"].as_object_mut() {
