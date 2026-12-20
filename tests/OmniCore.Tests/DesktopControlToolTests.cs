@@ -67,6 +67,7 @@ public sealed class DesktopControlToolTests
     [InlineData("click")]
     [InlineData("invoke")]
     [InlineData("set_value")]
+    [InlineData("execute_form")]
     public void Permission_deny_does_not_start_native_component_and_activation_grants_nothing(string operation)
     {
         using var f = new Fixture(); f.Activate(); using var tool = new DesktopControlTool(f.Gate);
@@ -86,6 +87,7 @@ public sealed class DesktopControlToolTests
     [InlineData("invoke", EffectClass.NonIdempotent)]
     [InlineData("set_value", EffectClass.NonIdempotent)]
     [InlineData("select_option", EffectClass.NonIdempotent)]
+    [InlineData("execute_form", EffectClass.NonIdempotent)]
     public void Effects_are_classified_without_io(string operation, EffectClass expected)
     {
         using var f = new Fixture(); f.Activate(); using var tool = new DesktopControlTool(f.Gate);

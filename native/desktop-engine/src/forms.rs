@@ -112,16 +112,17 @@ pub(crate) fn project(state: &mut Value, find: &Value) {
         .as_array()
         .map_or(&[][..], Vec::as_slice);
     let label = name(&find["name"]).unwrap();
-    let within = name(&find["within"]["name"]);
+    let scope = find.get("within_ref").unwrap_or(&find["within"]);
+    let within = name(&scope["name"]);
     let window = &state["window"]["bounds"];
     let mut count = 0;
     let mut matches = Vec::new();
     for row in rows {
         if row["offscreen"] != false
             || !matches_label(row, &label, find["control_type"].as_str())
-            || within.as_deref().is_some_and(|label| {
-                !inside(rows, row, label, find["within"]["control_type"].as_str())
-            })
+            || within
+                .as_deref()
+                .is_some_and(|label| !inside(rows, row, label, scope["control_type"].as_str()))
             || find["enabled"]
                 .as_bool()
                 .is_some_and(|enabled| row["enabled"].as_bool() != Some(enabled))
@@ -150,6 +151,17 @@ pub(crate) fn project(state: &mut Value, find: &Value) {
                 entry["value_truncated"] = json!(true);
             }
         }
+        if find["include_value"] == true {
+            if let Some(option) = row["selected_option"].as_str() {
+                entry["selected_option"] = json!(option.chars().take(256).collect::<String>());
+                if option.chars().count() > 256 {
+                    entry["value_truncated"] = json!(true);
+                }
+            }
+            if row["value_truncated"] == true {
+                entry["value_truncated"] = json!(true);
+            }
+        }
         matches.push(entry);
     }
     let truncated = count > matches.len() || accessibility["truncated"] != false;
@@ -159,9 +171,172 @@ pub(crate) fn project(state: &mut Value, find: &Value) {
     state["matched"] = json!(count == 1 && !truncated);
 }
 
+pub(crate) fn selector(field: &Value) -> Value {
+    let mut query = json!({"name":field["name"]});
+    for key in ["control_type", "within", "within_ref"] {
+        if let Some(value) = field.get(key) {
+            query[key] = value.clone();
+        }
+    }
+    query
+}
+
+pub(crate) fn validate_form(p: &Value) -> Result<&[Value]> {
+    let invalid = || {
+        Error::new(
+            "INVALID_PARAMS",
+            "Usa form con 1 a 48 campos únicos, selectores y valores válidos.",
+        )
+    };
+    let allowed = [
+        "name",
+        "control_type",
+        "within",
+        "within_ref",
+        "value",
+        "option",
+        "wait_until",
+        "wait_timeout_ms",
+    ];
+    if p.as_object().is_none_or(|o| {
+        o.keys()
+            .any(|k| !["window", "form", "include_timing"].contains(&k.as_str()))
+    }) || p.get("include_timing").is_some_and(|v| !v.is_boolean())
+    {
+        return Err(invalid());
+    }
+    let fields = p["form"]
+        .as_array()
+        .filter(|a| (1..=48).contains(&a.len()))
+        .ok_or_else(invalid)?;
+    let mut keys = std::collections::HashSet::new();
+    for field in fields {
+        if field
+            .as_object()
+            .is_none_or(|o| o.keys().any(|k| !allowed.contains(&k.as_str())))
+        {
+            return Err(invalid());
+        }
+        if !crate::form_scopes::valid(field) {
+            return Err(invalid());
+        }
+        let scope = field.get("within_ref").unwrap_or(&field["within"]);
+        validate(&selector(field))?;
+        let key = [
+            &field["name"],
+            &field["control_type"],
+            &scope["name"],
+            &scope["control_type"],
+        ]
+        .map(|v| v.as_str().unwrap_or("").trim().to_lowercase());
+        if !keys.insert(key) {
+            return Err(invalid());
+        }
+        let value = field.get("value");
+        let option = field.get("option");
+        if value.is_some() && option.is_some()
+            || value
+                .or(option)
+                .is_some_and(|v| v.as_str().is_none_or(|s| s.chars().count() > 256))
+            || option.is_some_and(|v| v.as_str().is_none_or(|s| s.trim().is_empty()))
+        {
+            return Err(invalid());
+        }
+        if let Some(wait) = field.get("wait_until") {
+            if value.or(option).is_none()
+                || wait.as_object().is_none_or(|o| {
+                    o.keys().any(|k| {
+                        !["name", "control_type", "within", "enabled"].contains(&k.as_str())
+                    })
+                })
+            {
+                return Err(invalid());
+            }
+            validate(wait)?;
+        }
+        if let Some(timeout) = field.get("wait_timeout_ms") {
+            if field.get("wait_until").is_none() || timeout.as_u64().is_none_or(|v| v > 5000) {
+                return Err(invalid());
+            }
+        }
+    }
+    Ok(fields)
+}
+
+pub(crate) fn proof(field: &Value, finding: &Value) -> Value {
+    let mut item = selector(field);
+    let property = if field.get("option").is_some() {
+        "selected_option"
+    } else {
+        "value"
+    };
+    let expected = field.get("value").or_else(|| field.get("option"));
+    let actual = finding["matches"][0]
+        .get(property)
+        .filter(|v| v.is_string());
+    let status = if finding["truncated"] != false {
+        "incomplete"
+    } else if finding["matched_count"] == 0 {
+        "missing"
+    } else if finding["matched"] != true {
+        "ambiguous"
+    } else if finding["matches"][0]["value_truncated"] == true {
+        "incomplete"
+    } else if let Some(actual) = actual {
+        item["value"] = actual.clone();
+        if expected.is_some_and(|e| e != actual) {
+            item["expected"] = expected.unwrap().clone();
+            "mismatch"
+        } else {
+            "ok"
+        }
+    } else {
+        "value_unavailable"
+    };
+    if status != "ok" {
+        item["status"] = json!(status);
+    }
+    item
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn form_validates_all_fields_before_input() {
+        let good = json!({"window":{"id":"1","pid":2,"identity":"a"},"form":[
+            {"name":"Región","control_type":"List","option":"090",
+             "wait_until":{"name":"Centro","enabled":true}},
+            {"name":"Centro","control_type":"List","option":"010"},
+            {"name":"Saldo","control_type":"Edit"}]});
+        assert_eq!(validate_form(&good).unwrap().len(), 3);
+        let mut duplicate = good.clone();
+        duplicate["form"][2]["name"] = json!("región");
+        duplicate["form"][2]["control_type"] = json!("List");
+        assert!(validate_form(&duplicate).is_err());
+        let mut mixed = good.clone();
+        mixed["form"][1]["value"] = json!("010");
+        assert!(validate_form(&mixed).is_err());
+        let mut invalid_wait = good.clone();
+        invalid_wait["form"][2]["wait_until"] = json!({"name":"Otra"});
+        assert!(validate_form(&invalid_wait).is_err());
+        let mut bad_timeout = good.clone();
+        bad_timeout["form"][0]["wait_timeout_ms"] = json!(5001);
+        assert!(validate_form(&bad_timeout).is_err());
+    }
+
+    #[test]
+    fn form_proof_requires_current_selected_option_and_unique_match() {
+        let f = json!({"name":"Región","option":"090"});
+        let mut finding = json!({"matched":true,"matched_count":1,"truncated":false,
+          "matches":[{"value":"090","selected_option":"080"}]});
+        assert_eq!(proof(&f, &finding)["status"], "mismatch");
+        finding["matches"][0]["selected_option"] = json!("090");
+        assert!(proof(&f, &finding).get("status").is_none());
+        finding["truncated"] = json!(true);
+        assert_eq!(proof(&f, &finding)["status"], "incomplete");
+    }
 
     #[test]
     fn scoped_enabled_find_preserves_the_element_index_and_window_relative_bounds() {

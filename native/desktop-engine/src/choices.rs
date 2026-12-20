@@ -66,6 +66,71 @@ fn option_type(kind: Option<UIA_CONTROLTYPE_ID>) -> bool {
     })
 }
 
+/// Read a single actual selection, with the same scope and privacy checks
+/// used for action references. Editable combo text alone is not selection proof.
+pub(crate) unsafe fn selected_label(
+    automation: &IUIAutomation,
+    walker: &IUIAutomationTreeWalker,
+    container: &IUIAutomationElement,
+) -> Option<String> {
+    unsafe {
+        let kind = container.CurrentControlType().ok()?;
+        if kind != UIA_ComboBoxControlTypeId && kind != UIA_ListControlTypeId {
+            return None;
+        }
+        let pid = container.CurrentProcessId().ok()?;
+        let selection = container
+            .GetCurrentPatternAs::<IUIAutomationSelectionPattern>(UIA_SelectionPatternId)
+            .ok()?
+            .GetCurrentSelection()
+            .ok()?;
+        if selection.Length().ok()? != 1 {
+            return None;
+        }
+        let item = selection.GetElement(0).ok()?;
+        if !option_type(item.CurrentControlType().ok())
+            || !belongs_to(
+                automation,
+                walker,
+                &item,
+                container,
+                kind == UIA_ComboBoxControlTypeId,
+            )
+            || !item
+                .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
+                    UIA_SelectionItemPatternId,
+                )
+                .ok()?
+                .CurrentIsSelected()
+                .ok()?
+                .as_bool()
+        {
+            return None;
+        }
+        let raw = automation.RawViewWalker().ok()?;
+        let mut ancestor = item.clone();
+        for _ in 0..=16 {
+            if ancestor.CurrentProcessId().ok() != Some(pid)
+                || ancestor
+                    .CurrentIsPassword()
+                    .ok()
+                    .is_none_or(|v| v.as_bool())
+            {
+                return None;
+            }
+            if automation
+                .CompareElements(&ancestor, container)
+                .is_ok_and(|v| v.as_bool())
+            {
+                let name = item.CurrentName().ok()?.to_string();
+                return (name.chars().count() <= 256).then_some(name);
+            }
+            ancestor = raw.GetParentElement(&ancestor).ok()?;
+        }
+        None
+    }
+}
+
 /// A named lookup only searches the previously observed control, never the desktop.
 pub(crate) unsafe fn select(
     automation: &IUIAutomation,

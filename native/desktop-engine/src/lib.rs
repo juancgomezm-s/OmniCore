@@ -2,6 +2,7 @@ mod accessibility;
 mod capture;
 pub mod capture_wgc;
 mod choices;
+pub mod form_scopes;
 mod forms;
 mod indicator;
 mod input;
@@ -9,15 +10,19 @@ pub use input::{TaskSwitcherAction, task_switcher_input};
 pub mod input_compat;
 mod menu;
 mod native;
+pub mod operation;
 pub mod server;
 mod switcher_ocr;
 mod task_switcher;
+mod uia_tree;
+mod uia_worker;
+pub mod user_input;
 pub mod windowing;
 
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Read, Write};
 
-pub fn run_driver() {
+pub fn run_driver(version: &'static str) {
     native::physical_dpi();
     let args: Vec<String> = std::env::args().collect();
     if run_worker() {
@@ -52,6 +57,8 @@ pub fn run_driver() {
         }
     };
     let mut server = server::Server::new(output, ttl, args.iter().any(|a| a == "--allow-input"));
+    server.set_product_version(version);
+    server.enable_persistent_uia();
     if args.iter().any(|a| a == "--allow-ocr") {
         server.allow_switcher_ocr();
     }
@@ -106,22 +113,44 @@ pub fn run_driver() {
 pub fn run_worker() -> bool {
     native::physical_dpi();
     let args: Vec<String> = std::env::args().collect();
+    if let Some(at) = args.iter().position(|x| x == "--uia-host") {
+        if let (Some(parent), Some(cookie)) = (
+            args.get(at + 1).and_then(|x| x.parse::<u32>().ok()),
+            args.get(at + 2).and_then(|x| x.parse::<usize>().ok()),
+        ) {
+            let _ = uia_worker::run(parent, cookie);
+        }
+        return true;
+    }
     if let Some(at) = args.iter().position(|x| x == "--worker") {
+        if let Some(cookie) = args.get(at + 2).and_then(|x| x.parse::<usize>().ok()) {
+            user_input::inherit_cookie(cookie);
+        }
         let mut raw = String::new();
         let result = io::stdin()
             .take(65537)
             .read_to_string(&mut raw)
-            .map_err(|_| server::Error::new("INVALID_JSON", "Cannot read worker request."))
+            .map_err(|_| {
+                server::Error::new(
+                    "INVALID_JSON",
+                    "No se pudo leer la solicitud del proceso auxiliar.",
+                )
+            })
             .and_then(|_| {
-                serde_json::from_str::<Value>(&raw)
-                    .map_err(|_| server::Error::new("INVALID_JSON", "Malformed worker JSON."))
+                serde_json::from_str::<Value>(&raw).map_err(|_| {
+                    server::Error::new("INVALID_JSON", "El JSON del proceso auxiliar es invÃ¡lido.")
+                })
             })
             .and_then(|data| match args.get(at + 1).map(String::as_str) {
                 Some("capture") => capture::capture(&data),
-                Some("uia_action") => accessibility::action(&data),
-                Some("accessibility") => accessibility::snapshot(&data),
                 Some("menu") => menu::snapshot(&data),
-                _ => Err(server::Error::new("INVALID_PARAMS", "Unknown worker.")),
+                Some(kind @ ("uia_action" | "accessibility" | "focus")) => {
+                    accessibility::Context::new()?.dispatch(kind, &data)
+                }
+                _ => Err(server::Error::new(
+                    "INVALID_PARAMS",
+                    "Proceso auxiliar desconocido.",
+                )),
             });
         println!(
             "{}",

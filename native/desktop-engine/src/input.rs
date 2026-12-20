@@ -3,7 +3,7 @@ use crate::{
     server::{Error, Result},
 };
 use serde_json::{Value, json};
-use std::{mem::size_of, thread::sleep, time::Duration};
+use std::{mem::size_of, time::Duration};
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Mouse {
@@ -49,7 +49,7 @@ fn key(vk: u16, scan: u16, flags: u32) -> Input {
                 scan,
                 flags,
                 time: 0,
-                extra: 0,
+                extra: crate::user_input::cookie(),
             },
         },
     }
@@ -64,10 +64,31 @@ fn mouse(flags: u32, data: u32) -> Input {
                 data,
                 flags,
                 time: 0,
-                extra: 0,
+                extra: crate::user_input::cookie(),
             },
         },
     }
+}
+/// One pixel aside and back, and the release of an unassigned key. Windows does
+/// not deliver a null movement to the hooks; no application reacts to these.
+pub(crate) fn probe_observer() -> bool {
+    use windows::Win32::{Foundation::POINT, UI::WindowsAndMessaging::GetCursorPos};
+    let mut at = POINT::default();
+    if unsafe { GetCursorPos(&mut at) }.is_err() {
+        return false;
+    }
+    let aside = movement((at.x + 1, at.y)).or_else(|_| movement((at.x - 1, at.y)));
+    let (Ok(aside), Ok(back)) = (aside, movement((at.x, at.y))) else {
+        return false;
+    };
+    let items = [aside, back, key(0xe8, 0, 2)];
+    let size = size_of::<Input>() as i32;
+    unsafe { SendInput(items.len() as u32, items.as_ptr(), size) == items.len() as u32 }
+}
+/// A null movement: it changes nothing and reaches no application.
+pub(crate) fn claim_last_input() -> bool {
+    let item = mouse(1, 0);
+    unsafe { SendInput(1, &item, size_of::<Input>() as i32) == 1 }
 }
 fn movement(p: (i32, i32)) -> Result<Input> {
     unsafe {
@@ -80,7 +101,7 @@ fn movement(p: (i32, i32)) -> Result<Input> {
         if w <= 0 || h <= 0 || p.0 < l || p.1 < t || p.0 >= l + w || p.1 >= t + h {
             return Err(Error::new(
                 "POINT_OUTSIDE_DESKTOP",
-                "Point is outside the virtual desktop.",
+                "El punto queda fuera del escritorio virtual.",
             ));
         }
         Ok(Input {
@@ -92,7 +113,7 @@ fn movement(p: (i32, i32)) -> Result<Input> {
                     data: 0,
                     flags: 0xc001,
                     time: 0,
-                    extra: 0,
+                    extra: crate::user_input::cookie(),
                 },
             },
         })
@@ -112,13 +133,20 @@ impl Session {
         if self.require_menu && crate::windowing::gui(self.hwnd)["menu_mode"] != true {
             return Err(Error::new(
                 "MENU_NOT_ACTIVE",
-                "The menu loop ended before the next key; no input sent.",
+                "El menú se cerró antes de enviar la siguiente tecla.",
             ));
         }
         unsafe {
             if GetAsyncKeyState(27) < 0 {
-                crate::indicator::cancel();
-                return Err(Error::new("CANCELLED", "Escape is held; input cancelled."));
+                if crate::user_input::guarded() {
+                    crate::user_input::interrupt();
+                } else {
+                    crate::indicator::cancel();
+                }
+                return Err(Error::new(
+                    "CANCELLED",
+                    "Se canceló la entrada al pulsar Escape.",
+                ));
             }
             if IsWindow(self.hwnd) == 0
                 || !crate::windowing::focus_matches(self.hwnd, self.owned_popups)
@@ -133,7 +161,7 @@ impl Session {
             {
                 return Err(Error::new(
                     "POINT_NOT_TARGET",
-                    "Point belongs to another window.",
+                    "El punto pertenece a otra ventana.",
                 ));
             }
             for vk in [16, 17, 18, 160, 161, 162, 163, 164, 165, 91, 92] {
@@ -148,7 +176,10 @@ impl Session {
                             })
                 });
                 if !owned && GetAsyncKeyState(vk) < 0 {
-                    return Err(Error::new("INPUT_BUSY", "Release physical modifier keys."));
+                    return Err(Error::new(
+                        "INPUT_BUSY",
+                        "Suelta las teclas modificadoras físicas.",
+                    ));
                 }
             }
             if self.mouse_guard {
@@ -156,7 +187,10 @@ impl Session {
                     if GetAsyncKeyState(vk) < 0
                         && !self.held.iter().any(|a| a.0 == 0 && a.3 == down)
                     {
-                        return Err(Error::new("INPUT_BUSY", "Release physical mouse buttons."));
+                        return Err(Error::new(
+                            "INPUT_BUSY",
+                            "Suelta los botones físicos del ratón.",
+                        ));
                     }
                 }
             }
@@ -186,26 +220,65 @@ impl Session {
             }
         }
     }
-    fn send(&mut self, items: &[Input], p: Option<(i32, i32)>) -> Result<()> {
-        self.check(p)?;
-        let n = unsafe {
-            SendInput(
-                items.len() as u32,
-                items.as_ptr(),
-                size_of::<Input>() as i32,
-            )
-        };
-        for i in &items[..n as usize] {
-            self.record(*i)
-        }
-        self.sent += n;
-        if n as usize != items.len() {
-            return Err(Error::new(
-                "INPUT_BLOCKED",
-                "Windows did not accept all input events; no elevation attempted.",
-            ));
+    /// Somebody may be holding a mouse button elsewhere: let them finish.
+    fn wait_for_buttons(&self) -> Result<()> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while self.mouse_guard
+            && self.held.is_empty()
+            && [1, 2, 4, 5, 6]
+                .iter()
+                .any(|vk| unsafe { GetAsyncKeyState(*vk) } < 0)
+            && std::time::Instant::now() < deadline
+        {
+            crate::operation::sleep(Duration::from_millis(10))?;
         }
         Ok(())
+    }
+    fn send(&mut self, items: &[Input], p: Option<(i32, i32)>) -> Result<()> {
+        // Clicks and wheel events, which only count at the verified point.
+        let aimed = items
+            .iter()
+            .filter(|i| i.kind == 0 && unsafe { i.data.mouse.flags } & 0x18aa != 0)
+            .count() as u64;
+        let moves = items
+            .first()
+            .is_some_and(|i| i.kind == 0 && unsafe { i.data.mouse.flags } & 1 != 0);
+        let mut attempts = 0;
+        loop {
+            self.wait_for_buttons()?;
+            self.check(p)?;
+            let discarded = crate::user_input::discarded();
+            let n = unsafe {
+                SendInput(
+                    items.len() as u32,
+                    items.as_ptr(),
+                    size_of::<Input>() as i32,
+                )
+            };
+            for i in &items[..n as usize] {
+                self.record(*i)
+            }
+            self.sent += n;
+            if n as usize != items.len() {
+                return Err(Error::new(
+                    "INPUT_BLOCKED",
+                    "Windows rechazó parte de la entrada.",
+                ));
+            }
+            let missed = crate::user_input::discarded() - discarded;
+            if missed == 0 {
+                return Ok(());
+            }
+            // Nothing of this batch reached the application: aim again.
+            attempts += 1;
+            if missed < aimed || !moves || attempts == 5 {
+                return Err(Error::new(
+                    "POINTER_CHANGED",
+                    "El puntero se apartó del punto verificado.",
+                )
+                .context(json!({"action_started":missed < aimed})));
+            }
+        }
     }
     fn cleanup(&mut self) -> Result<()> {
         let items: Vec<_> = self.held.iter().rev().map(|a| a.4).collect();
@@ -225,7 +298,7 @@ impl Session {
         if n as usize != items.len() {
             return Err(Error::new(
                 "INPUT_CLEANUP_FAILED",
-                "Manually release keys/buttons; Windows rejected synthetic releases.",
+                "Windows rechazó la liberación de las teclas o botones. Suéltalos manualmente.",
             ));
         }
         Ok(())
@@ -248,21 +321,21 @@ fn chord(s: &str) -> Result<Vec<Input>> {
         };
         if let Some(m) = m {
             if mods.contains(&m) {
-                return Err(Error::new("INVALID_PARAMS", "Duplicate modifier."));
+                return Err(Error::new(
+                    "INVALID_PARAMS",
+                    "Hay una tecla modificadora repetida.",
+                ));
             }
             mods.push(m)
         } else if base.replace(token).is_some() {
-            return Err(Error::new(
-                "INVALID_PARAMS",
-                "Exactly one base key is required.",
-            ));
+            return Err(Error::new("INVALID_PARAMS", "Indica una sola tecla base."));
         }
     }
-    let b = base.ok_or_else(|| Error::new("INVALID_PARAMS", "Missing base key."))?;
+    let b = base.ok_or_else(|| Error::new("INVALID_PARAMS", "Falta la tecla base."))?;
     if ["escape", "esc"].contains(&b.as_str()) {
         return Err(Error::new(
             "RESERVED_CANCEL_KEY",
-            "Escape is reserved for user cancellation.",
+            "Escape está reservado para cancelar.",
         ));
     }
     let vk = crate::input_compat::virtual_key(&b)
@@ -270,7 +343,7 @@ fn chord(s: &str) -> Result<Vec<Input>> {
     if [0x5b, 0x5c].contains(&vk) {
         return Err(Error::new(
             "SYSTEM_CHORD_NOT_SUPPORTED",
-            "Windows keys are unsupported.",
+            "Las teclas de Windows están reservadas.",
         ));
     }
     let f = crate::input_compat::extended_key(vk);
@@ -280,7 +353,7 @@ fn chord(s: &str) -> Result<Vec<Input>> {
     {
         return Err(Error::new(
             "SYSTEM_CHORD_NOT_SUPPORTED",
-            "System/window management chord is unsupported.",
+            "El atajo de administración de ventanas está reservado.",
         ));
     }
     let mut items: Vec<_> = mods.iter().map(|m| key(*m, 0, 0)).collect();
@@ -293,9 +366,9 @@ fn sequence(p: &Value) -> Result<(Vec<Vec<Input>>, usize, u64)> {
         items
             .iter()
             .map(|v| {
-                v.as_str()
-                    .map(str::to_owned)
-                    .ok_or_else(|| Error::new("INVALID_PARAMS", "keys must contain strings."))
+                v.as_str().map(str::to_owned).ok_or_else(|| {
+                    Error::new("INVALID_PARAMS", "keys debe contener valores de texto.")
+                })
             })
             .collect::<Result<_>>()?
     } else {
@@ -309,7 +382,7 @@ fn sequence(p: &Value) -> Result<(Vec<Vec<Input>>, usize, u64)> {
     {
         return Err(Error::new(
             "INVALID_PARAMS",
-            "At most 256 keys per sequence.",
+            "Se admiten hasta 256 teclas por secuencia.",
         ));
     }
     let chords = keys.iter().map(|k| chord(k)).collect::<Result<Vec<_>>>()?;
@@ -323,6 +396,7 @@ pub enum TaskSwitcherAction {
     Open,
     Dismiss,
     Select(i32, i32),
+    ConfirmFocusedCard,
 }
 
 pub fn task_switcher_input(hwnd: Handle, action: TaskSwitcherAction) -> Result<()> {
@@ -342,13 +416,41 @@ pub fn task_switcher_input(hwnd: Handle, action: TaskSwitcherAction) -> Result<(
             );
             if opened.is_ok() {
                 // The shell may still be handling Tab when it checks the modifiers.
-                sleep(Duration::from_millis(100));
+                crate::operation::sleep(Duration::from_millis(100))?;
             }
             opened
         }
         TaskSwitcherAction::Dismiss => session.send(&[key(27, 0, 0), key(27, 0, 2)], None),
+        TaskSwitcherAction::ConfirmFocusedCard => {
+            session.send(&[key(13, 0, 0), key(13, 0, 2)], None)
+        }
         TaskSwitcherAction::Select(x, y) => {
-            session.send(&[movement((x, y))?, mouse(2, 0), mouse(4, 0)], Some((x, y)))
+            use windows::Win32::{Foundation::POINT, UI::WindowsAndMessaging::GetCursorPos};
+            session.send(&[movement((x, y))?], Some((x, y)))?;
+            let deadline = std::time::Instant::now() + Duration::from_millis(150);
+            loop {
+                session.check(Some((x, y)))?;
+                let mut actual = POINT::default();
+                unsafe { GetCursorPos(&mut actual) }.map_err(|_| {
+                    Error::new(
+                        "POINT_NOT_TARGET",
+                        "No se pudo comprobar el puntero del selector.",
+                    )
+                })?;
+                if actual.x.abs_diff(x) <= 1 && actual.y.abs_diff(y) <= 1 {
+                    break session
+                        .send(&[movement((x, y))?, mouse(2, 0), mouse(4, 0)], Some((x, y)));
+                }
+                if std::time::Instant::now() >= deadline {
+                    break Err(Error::new(
+                        "POINT_NOT_TARGET",
+                        "El puntero no llegó a la tarjeta del selector.",
+                    )
+                    .context(json!({"requested_point":{"x":x,"y":y},
+                        "pointer":{"x":actual.x,"y":actual.y}})));
+                }
+                crate::operation::sleep(Duration::from_millis(10))?;
+            }
         }
     };
     session.cleanup()?;
@@ -365,6 +467,9 @@ pub fn perform(hwnd: Handle, method: &str, p: &Value, points: &[(i32, i32)]) -> 
         require_menu: p["require_menu"] == true,
     };
     let result = (|| {
+        s.wait_for_buttons()?;
+        // A click elsewhere would move the focus, or the pointer, half way.
+        let _pointer = crate::user_input::hold_pointer();
         s.check(None)?;
         match method {
             "type_text" => {
@@ -392,14 +497,14 @@ pub fn perform(hwnd: Handle, method: &str, p: &Value, points: &[(i32, i32)]) -> 
                     for (i, keys) in chords.iter().enumerate() {
                         s.send(keys, None)?;
                         if round + 1 < repeat || i + 1 < chords.len() {
-                            sleep(Duration::from_millis(delay));
+                            crate::operation::sleep(Duration::from_millis(delay))?;
                         }
                     }
                 }
             }
             "dismiss_menu" => {
                 if crate::windowing::gui(hwnd)["menu_mode"] != true {
-                    return Err(Error::new("MENU_NOT_ACTIVE", "No menu loop is active."));
+                    return Err(Error::new("MENU_NOT_ACTIVE", "No hay un menú activo."));
                 }
                 s.send(&[key(27, 0, 0), key(27, 0, 2)], None)?;
             }
@@ -412,7 +517,7 @@ pub fn perform(hwnd: Handle, method: &str, p: &Value, points: &[(i32, i32)]) -> 
                     .map_err(|e| Error::new("INVALID_PARAMS", &e.to_string()))?;
                 for i in 0..n {
                     if i > 0 {
-                        sleep(Duration::from_millis(50))
+                        crate::operation::sleep(Duration::from_millis(50))?
                     }
                     s.send(
                         &[movement(points[0])?, mouse(d, 0), mouse(u, 0)],
@@ -425,7 +530,7 @@ pub fn perform(hwnd: Handle, method: &str, p: &Value, points: &[(i32, i32)]) -> 
                     if p.get("scroll_x").is_some() || p.get("scroll_y").is_some() {
                         return Err(Error::new(
                             "INVALID_PARAMS",
-                            "Use legacy delta OR scroll_x/scroll_y.",
+                            "Usa delta o scroll_x/scroll_y.",
                         ));
                     }
                     (
@@ -442,42 +547,82 @@ pub fn perform(hwnd: Handle, method: &str, p: &Value, points: &[(i32, i32)]) -> 
                     crate::input_compat::wheel_deltas(x, y)
                 };
                 if sx == 0 && sy == 0 {
-                    return Err(Error::new("INVALID_PARAMS", "Scroll must be nonzero."));
+                    return Err(Error::new(
+                        "INVALID_PARAMS",
+                        "El desplazamiento debe ser distinto de cero.",
+                    ));
                 }
-                s.send(&[movement(points[0])?], Some(points[0]))?;
+                // One batch: somebody may be moving the pointer meanwhile.
+                let mut items = vec![movement(points[0])?];
                 if sy != 0 {
-                    s.send(&[mouse(0x800, sy as u32)], Some(points[0]))?;
+                    items.push(mouse(0x800, sy as u32));
                 }
                 if sx != 0 {
-                    s.send(&[mouse(0x1000, sx as u32)], Some(points[0]))?;
+                    items.push(mouse(0x1000, sx as u32));
                 }
+                s.send(&items, Some(points[0]))?;
             }
             "drag" => {
+                use windows::Win32::{Foundation::POINT, UI::WindowsAndMessaging::GetCursorPos};
                 let duration = p
                     .get("duration")
                     .map_or(Some(0.5), Value::as_f64)
                     .filter(|d| d.is_finite() && (0.05..=3.0).contains(d))
                     .ok_or_else(|| {
-                        Error::new("INVALID_PARAMS", "duration must be 0.05..3 seconds.")
+                        Error::new(
+                            "INVALID_PARAMS",
+                            "duration debe estar entre 0,05 y 3 segundos.",
+                        )
                     })?;
+                let hold = crate::server::integer(p, "destination_hold_ms", 80, 0, 1000)? as u64;
                 let (a, b) = (points[0], points[1]);
+                let at_pointer = |expected: (i32, i32)| -> Result<()> {
+                    let mut actual = POINT::default();
+                    if unsafe { GetCursorPos(&mut actual) }.is_err()
+                        || actual.x.abs_diff(expected.0) > 2
+                        || actual.y.abs_diff(expected.1) > 2
+                        || !crate::windowing::point_matches(
+                            hwnd,
+                            actual.x,
+                            actual.y,
+                            p["allow_owned_popups"] == true,
+                        )
+                    {
+                        return Err(Error::new(
+                            "POINTER_CHANGED",
+                            "El puntero se apartó del punto verificado.",
+                        ));
+                    }
+                    Ok(())
+                };
                 s.check(Some(b))?;
-                s.send(&[movement(a)?, mouse(2, 0)], Some(a))?;
+                s.send(&[movement(a)?], Some(a))?;
+                crate::operation::sleep(Duration::from_millis(16))?;
+                at_pointer(a)?;
+                s.send(&[mouse(2, 0)], Some(a))?;
                 let steps = (duration * 60.0).ceil() as i32;
                 for i in 1..=steps {
-                    sleep(Duration::from_secs_f64(duration / steps as f64));
+                    crate::operation::sleep(Duration::from_secs_f64(duration / steps as f64))?;
                     let at = (
                         a.0 + ((b.0 - a.0) as f64 * i as f64 / steps as f64).round() as i32,
                         a.1 + ((b.1 - a.1) as f64 * i as f64 / steps as f64).round() as i32,
                     );
                     s.send(&[movement(at)?], Some(at))?;
                 }
+                let mut remaining = hold;
+                while remaining > 0 {
+                    let pause = remaining.min(20);
+                    crate::operation::sleep(Duration::from_millis(pause))?;
+                    s.check(Some(b))?;
+                    remaining -= pause;
+                }
+                at_pointer(b)?;
                 s.send(&[mouse(4, 0)], Some(b))?;
             }
             _ => {
                 return Err(Error::new(
                     "METHOD_NOT_IMPLEMENTED",
-                    "Unknown input method.",
+                    "Método de entrada desconocido.",
                 ));
             }
         }

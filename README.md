@@ -24,7 +24,7 @@ repositorio, Git, el SDK de .NET ni Rust. Actualmente la entrega publicada es pr
 **npm — alternativa si ya tienes Node.js 20+ con npm y el runtime .NET 10 x64:**
 
 ```powershell
-npm.cmd install --global --ignore-scripts https://github.com/juancgomezm-s/OmniCore/releases/download/v0.1.1-rc.30/omnicore-cli-0.1.1-rc.30-win-x64.tgz
+npm.cmd install --global --ignore-scripts https://github.com/juancgomezm-s/OmniCore/releases/download/v0.1.1-rc.31/omnicore-cli-0.1.1-rc.31-win-x64.tgz
 ```
 
 Después puedes abrir la aplicación con **`omni.cmd`**, en la misma terminal.
@@ -32,7 +32,7 @@ El instalador PowerShell verifica hashes y firmas de las dependencias, las
 attestations del paquete de OmniCore y guarda la carpeta del comando en el `PATH`
 del usuario para los siguientes inicios. La alternativa npm usa el archivo de una
 versión concreta y requiere las dependencias instaladas. Para elegir una versión o un destino en PowerShell, añade
-`-Version 0.1.1-rc.30` o `-Prefix 'C:\Mis aplicaciones\OmniCore'` al primer comando.
+`-Version 0.1.1-rc.31` o `-Prefix 'C:\Mis aplicaciones\OmniCore'` al primer comando.
 El canal estable se selecciona con `-Channel Stable` cuando haya una release estable publicada.
 
 **Para actualizar, sólo ejecuta:**
@@ -48,6 +48,31 @@ Se conservan la configuración personal y un respaldo de la instalación anterio
 Si tienes una versión antigua que muestra la ayuda al ejecutar `omni update`,
 repite una vez el instalador PowerShell de arriba para incorporar este comando.
 También puedes gestionar las actualizaciones desde **Ajustes → General → Actualizaciones**.
+
+### OmniDesktop Control 0.7.28 y Codex en Windows x64
+
+Desde la rc.31, el paquete incluye el componente nativo de OmniCore y un
+conector MCP para Codex. Para instalar y registrar el conector en la misma
+operación añade `-ConfigureCodex` al instalador PowerShell de Preview.
+Por defecto la instalación y `omni update` dejan intacto el perfil de Codex.
+Si ya tienes OmniCore, cierra las sesiones que estén usando el conector y
+ejecuta `omni update`. Comprueba que se instaló la rc.31 o posterior antes
+de usar los nuevos comandos de la CLI npm.
+
+```powershell
+omni desktop codex install
+omni desktop codex status
+```
+
+Reinicia Codex y abre una sesión nueva. El registro usa `mcp --compact`
+por stdio, respeta `CODEX_HOME` y guarda la habilidad en español en
+`%USERPROFILE%\.agents\skills\omnidesktop-control`. Si ya usabas el
+instalador independiente, conserva esa conexión o retírala desde su carpeta
+antes de cambiar de proveedor. El registro evita sobrescribir entradas ajenas.
+Para desconectar el adaptador instalado por OmniCore, ejecuta
+`omni desktop codex remove` antes de desinstalar el paquete o cambiar de prefijo.
+El runtime opcional de OCR se distribuye por separado del paquete Preview.
+OmniCore sigue utilizando su propio motor de permisos y su skill nativa.
 
 OmniCore es un runtime **local-first en C#/.NET 10** para trabajar sobre repositorios con modelos locales o de frontera. Su primer cliente es el CLI `omni`; Protocol y Client también están preparados para consumidores como OmniCoder.
 
@@ -366,8 +391,8 @@ Disponibilidad y cuotas dependen de la cuenta y del proveedor en el momento de l
 
 La skill `desktop-control` se carga automáticamente al pedir una prueba o control
 de una ventana y libera su selección automática al terminar. Captura WGC/PrintWindow,
-UI Automation, teclado y ratón usan el núcleo Rust incluido con OmniCore. La cortina
-morada y el botón Cancelar/Escape indican actividad y detienen el turno; la skill
+UI Automation, teclado y ratón usan el núcleo Rust incluido con OmniCore. El marco
+morado y el aviso superior con Cancelar/Escape indican actividad y detienen el turno; la skill
 conserva los permisos existentes. Las capturas contienen sólo la ventana elegida.
 
 Puedes invocarla con `/skill-desktop-control`. Los modelos de solo texto pueden
@@ -377,7 +402,17 @@ entrada de imágenes y herramientas nativas en la ruta seleccionada. En un model
 configurado manualmente, declara `inputModalities: [text, image]` en `models.yaml`
 si el servidor confirma que acepta imágenes.
 
-Desde la versión 0.7.15, `find` acota la búsqueda de un campo al grupo del
+Desde 0.7.24, `execute_form` comparte una observación entre las escrituras de un
+formulario y comprueba cada control en vivo antes de escribirlo. Mover el ratón,
+hacer clic o usar la rueda mientras trabaja no lo cancela; si un clic activa otra
+ventana, recupera el foco y continúa. Una tecla o Cancelar lo detienen.
+
+En 0.7.23 el aviso de actividad se mantiene al frente y el marco de 10 píxeles
+lógicos escala con el DPI. La entrada del agente atraviesa el aviso y el usuario
+conserva Cancelar y Escape.
+
+Desde la versión 0.7.22, `execute_form` permite completar y verificar hasta 48 campos
+en una llamada, con esperas condicionadas y UIA persistente incremental. `find` acota la búsqueda de un campo al grupo del
 formulario y puede esperar a que el campo se habilite. `select_option` busca la
 etiqueta exacta dentro de la lista observada. Las rutas con visión también pueden
 recibir un recorte en píxeles físicos de la ventana, a resolución original o reducida.

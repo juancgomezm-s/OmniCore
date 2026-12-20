@@ -4,14 +4,17 @@ $manifest = Join-Path $PSScriptRoot 'Cargo.toml'
 if (!$SkipTests) {
     & $Cargo test --locked --manifest-path (Join-Path $PSScriptRoot "../desktop-engine/Cargo.toml") --target-dir (Join-Path $PSScriptRoot "target")
     if ($LASTEXITCODE -ne 0) { throw 'Shared Rust engine tests failed.' }
-    & $Cargo test --locked --manifest-path $manifest
+    & $Cargo test --locked --workspace --manifest-path $manifest
     if ($LASTEXITCODE -ne 0) { throw 'Rust tests failed.' }
 }
-& $Cargo build --release --locked --manifest-path $manifest
+& $Cargo build --release --locked --workspace --manifest-path $manifest
 if ($LASTEXITCODE -ne 0) { throw 'Rust build failed.' }
 $executable = Join-Path $PSScriptRoot 'target/release/omnicore-desktop.exe'
 $hash = (Get-FileHash -LiteralPath $executable -Algorithm SHA256).Hash.ToLowerInvariant()
 [IO.File]::WriteAllText((Join-Path $PSScriptRoot 'desktop.sha256'), $hash, [Text.UTF8Encoding]::new($false))
+$mcp = Join-Path $PSScriptRoot 'target/release/omnidesktop-control.exe'
+$mcpHash = (Get-FileHash -LiteralPath $mcp -Algorithm SHA256).Hash.ToLowerInvariant()
+[IO.File]::WriteAllText("$mcp.sha256", $mcpHash, [Text.UTF8Encoding]::new($false))
 $metadataText = & $Cargo metadata --locked --format-version 1 --manifest-path $manifest
 if ($LASTEXITCODE -ne 0) { throw 'Cannot collect dependency notices.' }
 $metadata = $metadataText | ConvertFrom-Json

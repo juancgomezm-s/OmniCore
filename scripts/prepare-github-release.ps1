@@ -121,6 +121,11 @@ $nativeFile = Join-Path $dotnetOutput 'native/omnicore-desktop.exe'
 if (-not (Test-Path -LiteralPath $nativeFile -PathType Leaf) -or (Get-FileHash -LiteralPath $nativeFile -Algorithm SHA256).Hash.ToLowerInvariant() -cne $nativePin) {
     throw 'The Windows release is missing its pinned desktop component.'
 }
+$mcpFile = Join-Path $dotnetOutput 'native/omnidesktop-control.exe'
+$mcpPin = (Get-Content -LiteralPath "$mcpFile.sha256" -Raw).Trim()
+if ($mcpPin -cnotmatch '^[a-f0-9]{64}$' -or (Get-FileHash -LiteralPath $mcpFile -Algorithm SHA256).Hash.ToLowerInvariant() -cne $mcpPin) {
+    throw 'The Windows release is missing its verified Codex MCP connector.'
+}
 $verifierDirectory = Join-Path $dotnetOutput 'verifier'
 New-Item -ItemType Directory -Path $verifierDirectory -Force | Out-Null
 Copy-Item -LiteralPath $ghExecutable -Destination (Join-Path $verifierDirectory 'gh.exe')

@@ -237,7 +237,8 @@ pub fn snapshot(data: &Value) -> Result<Value> {
         return Ok(native);
     }
     let (_, max_items) = limits(options)?;
-    let ui = crate::accessibility::snapshot(&json!({"hwnd":hwnd,"max_elements":500}))?;
+    let ui = crate::accessibility::Context::new()?
+        .dispatch("accessibility", &json!({"hwnd":hwnd,"max_elements":500}))?;
     // UIA_Menu, UIA_MenuBar and UIA_MenuItem are a partial view of the visible menu.
     let mut visible = ui["elements"]
         .as_array()
