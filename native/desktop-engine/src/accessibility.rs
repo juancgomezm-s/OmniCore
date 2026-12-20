@@ -640,7 +640,7 @@ fn menu_snapshot(data: &Value, automation: &IUIAutomation) -> Result<Value> {
 
 /// Semantic mutations run in the same killable worker boundary as UIA reads.
 fn registered_element(
-    registry: Registry,
+    registry: &Registry,
     data: &Value,
     root: &IUIAutomationElement,
     walker: &IUIAutomationTreeWalker,
@@ -684,7 +684,25 @@ fn registered_element(
     None
 }
 
+/// Consume the registry on every semantic action, even if the action fails. Only
+/// consecutive writes of one form keep it, and only after a write that succeeded.
 fn action(data: &Value, context: &mut Context) -> Result<Value> {
+    let registry = context.registry.take();
+    let result = act(data, context, registry.as_ref());
+    if data["retain_registry"] == true && result.is_ok() {
+        context.registry = registry;
+    }
+    result
+}
+
+/// The element was rejected before any pattern was invoked, so resolving it
+/// again cannot repeat an action.
+fn not_started(code: &str, message: &str, mut context: Value) -> Error {
+    context["action_started"] = json!(false);
+    Error::new(code, message).context(context)
+}
+
+fn act(data: &Value, context: &mut Context, registry: Option<&Registry>) -> Result<Value> {
     use std::time::{Duration, Instant};
     use windows::core::BSTR;
     unsafe {
@@ -701,9 +719,11 @@ fn action(data: &Value, context: &mut Context) -> Result<Value> {
                 ));
             }
             if !crate::windowing::focus_matches(h, data["allow_owned_popups"] == true) {
-                return Err(Error::new(
+                // Always verified before a control is written, selected or invoked.
+                return Err(not_started(
                     "FOCUS_CHANGED",
                     "El destino debe seguir en primer plano.",
+                    json!({}),
                 ));
             }
             Ok(())
@@ -727,13 +747,10 @@ fn action(data: &Value, context: &mut Context) -> Result<Value> {
             .ControlViewWalker()
             .map_err(|_| Error::new("UIA_FAILED", "No se pudo recorrer el árbol del destino."))?;
         let deadline = Instant::now() + Duration::from_secs(7);
-        // Consume the registry on every semantic action, even if the action
-        // fails. On a missing or unverifiable entry perform the original
-        // bounded live search, before sending any input.
-        let cached = context
-            .registry
-            .take()
-            .and_then(|registry| registered_element(registry, data, &root, &walker, a, h));
+        // On a missing or unverifiable entry perform the original bounded live
+        // search, before sending any input.
+        let cached =
+            registry.and_then(|registry| registered_element(registry, data, &root, &walker, a, h));
         let mut stack = vec![(root, 0usize)];
         if let Some(element) = cached {
             context.registry_hit = true;
@@ -743,9 +760,10 @@ fn action(data: &Value, context: &mut Context) -> Result<Value> {
         while let Some((element, depth)) = stack.pop() {
             count += 1;
             if count > 2000 || Instant::now() >= deadline {
-                return Err(Error::new(
+                return Err(not_started(
                     "ELEMENT_CHANGED",
                     "Se agotó el límite de búsqueda del elemento.",
+                    json!({}),
                 ));
             }
             if element.CurrentProcessId().ok() != Some(native::pid(h) as i32) {
@@ -753,9 +771,9 @@ fn action(data: &Value, context: &mut Context) -> Result<Value> {
             }
             let ids = runtime_id(&element);
             if json!(ids) == expected["runtime_id"] {
-                let r = element
-                    .CurrentBoundingRectangle()
-                    .map_err(|_| Error::new("ELEMENT_CHANGED", "Falta la geometría."))?;
+                let r = element.CurrentBoundingRectangle().map_err(|_| {
+                    not_started("ELEMENT_CHANGED", "Falta la geometría.", json!({}))
+                })?;
                 let bounds =
                     json!({"x":r.left,"y":r.top,"width":r.right-r.left,"height":r.bottom-r.top});
                 if bounds != expected["bounds"] && data["refresh_expired"] != true
@@ -768,9 +786,10 @@ fn action(data: &Value, context: &mut Context) -> Result<Value> {
                         .map(|v| v.as_bool())
                         .unwrap_or(true)
                 {
-                    return Err(Error::new(
+                    return Err(not_started(
                         "ELEMENT_CHANGED",
                         "Cambió la geometría o la disponibilidad del elemento.",
+                        json!({}),
                     ));
                 }
                 let safe_name = if element.CurrentIsPassword().map(|v| v.as_bool()) == Ok(false) {
@@ -785,7 +804,11 @@ fn action(data: &Value, context: &mut Context) -> Result<Value> {
                     || element.CurrentControlType().map(|v| v.0).unwrap_or(0)
                         != expected["control_type_id"].as_i64().unwrap_or(0) as i32
                 {
-                    return Err(Error::new("SNAPSHOT_STALE","Otro elemento reutilizó el RuntimeId.").context(json!({"current_element":{"name":safe_name,"control_type_id":element.CurrentControlType().map(|v|v.0).unwrap_or(0)}})));
+                    return Err(not_started(
+                        "SNAPSHOT_STALE",
+                        "Otro elemento reutilizó el RuntimeId.",
+                        json!({"current_element":{"name":safe_name,"control_type_id":element.CurrentControlType().map(|v|v.0).unwrap_or(0)}}),
+                    ));
                 }
                 let mut used = "invoke";
                 validate()?;
@@ -806,8 +829,12 @@ fn action(data: &Value, context: &mut Context) -> Result<Value> {
                                 cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
                                 dwTime: 0,
                             };
-                            if !GetLastInputInfo(&mut last).as_bool()
-                                || data["input_stamp"] != last.dwTime
+                            // A null stamp means that the parent's observer guards
+                            // the request: it ignores the mouse and ends this host on
+                            // a key.
+                            if !data["input_stamp"].is_null()
+                                && (!GetLastInputInfo(&mut last).as_bool()
+                                    || data["input_stamp"] != last.dwTime)
                             {
                                 return Err(Error::new(
                                     "INPUT_BUSY",
@@ -1016,13 +1043,14 @@ fn action(data: &Value, context: &mut Context) -> Result<Value> {
                 }
             }
         }
-        Err(Error::new(
+        Err(not_started(
             if data["refresh_expired"] == true {
                 "SNAPSHOT_STALE"
             } else {
                 "ELEMENT_CHANGED"
             },
             "El elemento dejó de existir. Toma una observación nueva.",
+            json!({}),
         ))
     }
 }

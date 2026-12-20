@@ -123,7 +123,7 @@ pub(crate) fn record(name: &'static str, milliseconds: f64) {
         }
     });
 }
-pub(crate) fn count(name: &'static str, number: u64) {
+pub fn count(name: &'static str, number: u64) {
     METRICS.with(|v| {
         if let Some(map) = v.borrow_mut().as_mut() {
             map.entry(name.into()).or_default().1 += number;

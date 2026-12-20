@@ -15,7 +15,7 @@ mod switcher_ocr;
 mod task_switcher;
 mod uia_tree;
 mod uia_worker;
-mod user_input;
+pub mod user_input;
 pub mod windowing;
 
 use serde_json::{Value, json};

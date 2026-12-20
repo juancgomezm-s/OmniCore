@@ -83,6 +83,20 @@ de ventana, cancelación y resultado parcial sin reintentos automáticos. El hos
 UIA persistente procesa las consultas selectivas y transfiere cambios incrementales
 del árbol cuando hay una base válida. El transporte sigue siendo NDJSON.
 
+Desde 0.7.24 las escrituras de un formulario comparten una observación, que se
+renueva tras seleccionar una opción, esperar una dependencia o encontrar un control
+distinto. Antes de cada escritura el motor vuelve a comprobar en vivo identidad,
+posición, estado y foco. Sólo se resuelve otra vez una referencia rechazada antes
+de actuar.
+
+Durante `execute_form` el observador de entrada cancela con una tecla ajena. El
+ratón no cancela. Como Windows puede intercalar un movimiento ajeno entre el
+movimiento y la pulsación propios, el observador retiene el ratón mientras dura un
+clic, un arrastre o el selector de tareas (5 s como máximo) y descarta una pulsación
+propia fuera del punto verificado. Si un clic activa otra ventana, se pide de nuevo
+el primer plano tras un evento propio inerte y se continúa. La entrada firmada por
+la capa de accesibilidad de Windows no se considera intervención humana.
+
 `screenshot_region` recorta en píxeles físicos relativos a la ventana antes de
 aplicar `image_scale`. Requiere `include_screenshot: true` y una ruta con visión.
 El `screenshot_id` conserva el origen del recorte para mapear las coordenadas.

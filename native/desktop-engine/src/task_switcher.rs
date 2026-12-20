@@ -79,7 +79,7 @@ fn unavailable(reason: &str) -> Error {
     Error::new("TASK_SWITCHER_UNAVAILABLE", reason)
 }
 
-pub struct TaskSwitcher(u64);
+pub struct TaskSwitcher(u64, #[allow(dead_code)] crate::user_input::PointerHold);
 
 pub struct CardPoint {
     pub coordinates: (i32, i32),
@@ -99,6 +99,16 @@ pub fn input_stamp() -> Result<u32> {
     Ok(last.dwTime)
 }
 
+/// The observer of the current request already ends it on a key and ignores the
+/// mouse. Only without it compare the idle clock, which also moves with the mouse.
+fn input_changed(expected: u32) -> Result<bool> {
+    if crate::user_input::guarded() {
+        crate::operation::check()?;
+        return Ok(false);
+    }
+    Ok(input_stamp()? != expected)
+}
+
 impl TaskSwitcher {
     pub fn open(origin: u64) -> Result<Self> {
         if origin == 0 || foreground() != origin || shell_switcher(origin) {
@@ -109,13 +119,15 @@ impl TaskSwitcher {
         if windowing::gui(origin as isize)["menu_mode"] == true {
             return Err(unavailable("Hay un menú activo en la ventana de origen."));
         }
+        // A click or a hover elsewhere would close it or change its selection.
+        let pointer = crate::user_input::hold_pointer();
         task_switcher_input(origin as isize, TaskSwitcherAction::Open)?;
         let deadline = Instant::now() + Duration::from_millis(1200);
         loop {
             crate::indicator::check()?;
             let current = foreground();
             if current != origin && shell_switcher(current) {
-                return Ok(Self(current));
+                return Ok(Self(current, pointer));
             }
             if Instant::now() >= deadline {
                 return Err(unavailable(
@@ -163,7 +175,7 @@ impl TaskSwitcher {
                 "El selector cambió antes de elegir la tarjeta.",
             ));
         }
-        if input_stamp()? != expected_input {
+        if input_changed(expected_input)? {
             return Err(Error::new(
                 "INPUT_BUSY",
                 "Hubo entrada durante la observación del selector.",
@@ -177,7 +189,7 @@ impl TaskSwitcher {
                     Err(error) => return Err(error),
                 }
             }
-            if input_stamp()? != expected_input {
+            if input_changed(expected_input)? {
                 return Err(Error::new(
                     "INPUT_BUSY",
                     "Cambió la entrada antes del clic.",

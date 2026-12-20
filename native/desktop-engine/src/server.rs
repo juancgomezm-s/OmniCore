@@ -202,6 +202,8 @@ struct Observation {
     image: Value,
     ttl: f64,
 }
+/// A form of 48 controls and the condition that one of them waits for.
+const LOOKUP_QUERIES: usize = 64;
 pub struct Server {
     output: PathBuf,
     ttl: f64,
@@ -212,6 +214,7 @@ pub struct Server {
     bindings: HashMap<String, (String, String)>,
     observations: HashMap<String, Observation>,
     persistent_uia: bool,
+    retain_writes: bool,
     uia_host: RefCell<Option<crate::uia_worker::Worker>>,
     product_version: &'static str,
 }
@@ -227,6 +230,7 @@ impl Server {
             bindings: HashMap::new(),
             observations: HashMap::new(),
             persistent_uia: false,
+            retain_writes: false,
             uia_host: RefCell::new(None),
             product_version: env!("CARGO_PKG_VERSION"),
         }
@@ -302,7 +306,8 @@ impl Server {
         self.uia(
             "uia_action",
             json!({"hwnd":h,"identity":native::identity(&window)?,"element":card,
-                "operation":"task_switcher","input_stamp":stamp}),
+                "operation":"task_switcher",
+                "input_stamp":(!crate::user_input::guarded()).then_some(stamp)}),
         )
     }
     fn invalidate(&mut self, id: &str) {
@@ -371,10 +376,10 @@ impl Server {
             return Err(Error::new("WINDOW_NOT_VISIBLE", "Target must be visible."));
         }
         if !crate::windowing::focus_matches(h, self.allow_owned_popups) {
-            return Err(Error::new(
-                "FOCUS_CHANGED",
-                "Activate target and refresh state.",
-            ));
+            return Err(
+                Error::new("FOCUS_CHANGED", "Activate target and refresh state.")
+                    .context(json!({"action_started":false})),
+            );
         }
         if let Some(modal) = crate::windowing::blocked_by(h) {
             return Err(Error::new(
@@ -532,6 +537,7 @@ impl Server {
         let window = json!({"id":w["id"],"pid":w["pid"],"identity":w["identity"]});
         let mut completed = Vec::new();
         let mut active = Value::Null;
+        self.retain_writes = self.persistent_uia;
         let result = (|| {
             if writes {
                 self.call(
@@ -539,6 +545,14 @@ impl Server {
                     &json!({"window":window,"fallback":"task_switcher"}),
                 )?;
             }
+            // Consecutive writes share one observation while it still proves a unique,
+            // enabled control. The engine verifies the live control before each write.
+            let selectors: Vec<_> = fields
+                .iter()
+                .filter(|f| f.get("value").is_some() || f.get("option").is_some())
+                .map(crate::forms::selector)
+                .collect();
+            let mut view: Option<Value> = None;
             for field in fields {
                 let (method, property) = if field.get("value").is_some() {
                     ("set_value", "value")
@@ -548,56 +562,114 @@ impl Server {
                     continue;
                 };
                 active = crate::forms::selector(field);
-                crate::indicator::check()?;
-                let find =
-                    self.state(&json!({"window":window,"find":active,"include_text":true}))?;
-                if find["matched"] != true || find["matches"][0]["enabled"] != true {
-                    return Err(Error::new(
-                        "ELEMENT_UNAVAILABLE",
-                        "El campo no es único o no está habilitado.",
-                    ));
-                }
-                let mut action = json!({"window":window,"observation_id":find["observation_id"],
-                    "element_index":find["matches"][0]["element_index"]});
-                action[property] = field[property].clone();
-                self.call(method, &action)?;
-                completed.push(active.clone());
-                if let Some(wait) = field.get("wait_until") {
-                    let mut wait = wait.clone();
-                    wait["wait_ms"] = field.get("wait_timeout_ms").cloned().unwrap_or(json!(3000));
-                    if self.state(&json!({"window":window,"find":wait,"include_text":true}))?["matched"]
-                        != true
+                let mut regained = 0;
+                loop {
+                    crate::indicator::check()?;
+                    let (_, current) = self.resolve(&json!({"window":window}))?;
+                    if view
+                        .as_ref()
+                        .is_some_and(|v| v["window"]["bounds"] != current["bounds"])
                     {
+                        view = None;
+                    }
+                    let reused = view.is_some();
+                    if !reused {
+                        view = Some(self.observe_form(h, current, &selectors)?);
+                    }
+                    let mut find = view.clone().unwrap();
+                    crate::forms::project(&mut find, &active);
+                    if find["matched"] != true || find["matches"][0]["enabled"] != true {
+                        if reused {
+                            view = None;
+                            continue;
+                        }
                         return Err(Error::new(
-                            "WAIT_TIMEOUT",
-                            "No se confirmó el control dependiente.",
+                            "ELEMENT_UNAVAILABLE",
+                            "El campo no es único o no está habilitado.",
                         ));
+                    }
+                    let mut action = json!({"window":window,"observation_id":find["observation_id"],
+                        "element_index":find["matches"][0]["element_index"]});
+                    action[property] = field[property].clone();
+                    let Err(error) = self.call(method, &action) else {
+                        break;
+                    };
+                    // Only a rejection before acting may be resolved again.
+                    view = None;
+                    if error.context["action_started"] != false && error.code != "STALE_OBSERVATION"
+                    {
+                        return Err(error);
+                    }
+                    if error.code == "FOCUS_CHANGED" {
+                        // The mouse never ends a form: somebody clicked elsewhere.
+                        if regained == 3 || !crate::user_input::take_click() {
+                            return Err(error);
+                        }
+                        regained += 1;
+                        self.call(
+                            "activate_window",
+                            &json!({"window":window,"fallback":"task_switcher"}),
+                        )?;
+                    } else if !reused {
+                        return Err(error);
+                    }
+                }
+                completed.push(active.clone());
+                if method == "select_option" {
+                    // A selection may have rebuilt the form.
+                    view = None;
+                }
+                if let Some(wait) = field.get("wait_until") {
+                    let budget = Duration::from_millis(
+                        field
+                            .get("wait_timeout_ms")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(3000),
+                    );
+                    let mut queries = selectors.clone();
+                    queries.push(wait.clone());
+                    let started = Instant::now();
+                    loop {
+                        crate::indicator::check()?;
+                        let (_, current) = self.resolve(&json!({"window":window}))?;
+                        let state = self.observe_form(h, current, &queries)?;
+                        let mut find = state.clone();
+                        crate::forms::project(&mut find, wait);
+                        if find["matched"] == true {
+                            // It also serves the next writes.
+                            view = Some(state);
+                            break;
+                        }
+                        if started.elapsed() >= budget {
+                            return Err(Error::new(
+                                "WAIT_TIMEOUT",
+                                "No se confirmó el control dependiente.",
+                            ));
+                        }
+                        crate::operation::sleep(
+                            Duration::from_millis(100)
+                                .min(budget.saturating_sub(started.elapsed())),
+                        )?;
                     }
                 }
             }
             active = Value::Null;
+            crate::indicator::check()?;
+            let (_, current) = self.resolve(&json!({"window":window}))?;
+            let queries: Vec<_> = fields
+                .iter()
+                .map(|f| {
+                    let mut q = crate::forms::selector(f);
+                    q["include_value"] = json!(true);
+                    q
+                })
+                .collect();
+            let state = self.observe_form(h, current, &queries)?;
             let mut proof = Vec::with_capacity(fields.len());
-            for chunk in fields.chunks(20) {
-                crate::indicator::check()?;
-                let (_, current) = self.resolve(&json!({"window":window}))?;
-                let queries: Vec<_> = chunk
-                    .iter()
-                    .map(|f| {
-                        let mut q = crate::forms::selector(f);
-                        q["include_value"] = json!(true);
-                        q
-                    })
-                    .collect();
-                let state = self.observe(
-                    h,
-                    current,
-                    &json!({"include_text":true,"max_elements":500,"lookup_queries":queries}),
-                )?;
-                for (field, query) in chunk.iter().zip(&queries) {
-                    let mut finding = state.clone();
-                    crate::forms::project(&mut finding, query);
-                    proof.push(crate::forms::proof(field, &finding));
-                }
+            for (field, query) in fields.iter().zip(&queries) {
+                let mut finding = state.clone();
+                crate::forms::project(&mut finding, query);
+                proof.push(crate::forms::proof(field, &finding));
             }
             let verified = proof.iter().filter(|f| f.get("status").is_none()).count();
             Ok(
@@ -605,6 +677,11 @@ impl Server {
                 "completed_field_actions":completed.len(),"elapsed_ms":started.elapsed().as_millis(),"automatic_retry":false}),
             )
         })();
+        self.retain_writes = false;
+        if result.is_err() {
+            // A retained view predates the writes that did complete.
+            self.invalidate(w["id"].as_str().unwrap());
+        }
         result.map_err(|mut error: Error| {
             error.retriable = false;
             error.context["completed_field_actions"] = json!(completed);
@@ -612,6 +689,13 @@ impl Server {
             error.context["automatic_retry"] = json!(false);
             error
         })
+    }
+    fn observe_form(&mut self, h: isize, w: Value, queries: &[Value]) -> Result<Value> {
+        self.observe(
+            h,
+            w,
+            &json!({"include_text":true,"max_elements":500,"lookup_queries":queries}),
+        )
     }
     fn state(&mut self, p: &Value) -> Result<Value> {
         let (h, w) = self.resolve(p)?;
@@ -735,7 +819,7 @@ impl Server {
                     let mut inspection = json!({"hwnd":h,"max_elements":integer(p,"max_elements",200,1,500)?,
                         "observation_id":oid,"tree_identity":w["identity"]});
                     if let Some(queries) = p["lookup_queries"].as_array()
-                        && (1..=20).contains(&queries.len())
+                        && (1..=LOOKUP_QUERIES).contains(&queries.len())
                         && serde_json::to_vec(queries).is_ok_and(|data| data.len() <= 48 * 1024)
                     {
                         inspection["lookup_queries"] = json!(queries);
@@ -923,9 +1007,24 @@ impl Server {
                     }
                     native::SetForegroundWindow(h);
                 }
-                let deadline = Instant::now() + Duration::from_millis(direct_timeout);
+                let started = Instant::now();
+                let deadline = started + Duration::from_millis(direct_timeout);
+                let mut asked_again = false;
                 loop {
                     crate::indicator::check()?;
+                    if !asked_again
+                        && started.elapsed() >= Duration::from_millis(40)
+                        && crate::user_input::guarded()
+                        && unsafe { native::GetForegroundWindow() } != h
+                    {
+                        // Windows grants the foreground to the process behind the
+                        // last input, which was somebody's click on another window.
+                        asked_again = true;
+                        crate::operation::count("activation.requested_again", 1);
+                        if crate::input::claim_last_input() {
+                            unsafe { native::SetForegroundWindow(h) };
+                        }
+                    }
                     if unsafe { native::GetForegroundWindow() } == h {
                         self.invalidate(w["id"].as_str().unwrap());
                         return Ok(
@@ -1035,13 +1134,17 @@ impl Server {
                             "Refresh accessibility before an element action.",
                         )
                     })?;
+                let retain = self.retain_writes && method == "set_value";
                 let result = self.uia(
                     "uia_action",
                     json!({"hwnd":h,"identity":native::identity(&w)?,"element":element,"operation":method,
                         "value":p.get("value"),"option":p.get("option"),"allow_owned_popups":self.allow_owned_popups,
-                        "observation_id":p["observation_id"],"refresh_expired":o.created.elapsed().as_secs_f64()>o.ttl}),
+                        "observation_id":p["observation_id"],"refresh_expired":o.created.elapsed().as_secs_f64()>o.ttl,
+                        "retain_registry":retain}),
                 );
-                self.invalidate(w["id"].as_str().unwrap());
+                if !retain || result.is_err() {
+                    self.invalidate(w["id"].as_str().unwrap());
+                }
                 Ok(
                     json!({"performed":method,"window_id":w["id"],"details":result?,"requires_fresh_observation":true}),
                 )

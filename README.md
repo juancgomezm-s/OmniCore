@@ -377,6 +377,11 @@ entrada de imágenes y herramientas nativas en la ruta seleccionada. En un model
 configurado manualmente, declara `inputModalities: [text, image]` en `models.yaml`
 si el servidor confirma que acepta imágenes.
 
+Desde 0.7.24, `execute_form` comparte una observación entre las escrituras de un
+formulario y comprueba cada control en vivo antes de escribirlo. Mover el ratón,
+hacer clic o usar la rueda mientras trabaja no lo cancela; si un clic activa otra
+ventana, recupera el foco y continúa. Una tecla o Cancelar lo detienen.
+
 En 0.7.23 el aviso de actividad se mantiene al frente y el marco de 10 píxeles
 lógicos escala con el DPI. La entrada del agente atraviesa el aviso y el usuario
 conserva Cancelar y Escape.

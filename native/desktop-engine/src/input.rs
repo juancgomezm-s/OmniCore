@@ -69,6 +69,27 @@ fn mouse(flags: u32, data: u32) -> Input {
         },
     }
 }
+/// One pixel aside and back, and the release of an unassigned key. Windows does
+/// not deliver a null movement to the hooks; no application reacts to these.
+pub(crate) fn probe_observer() -> bool {
+    use windows::Win32::{Foundation::POINT, UI::WindowsAndMessaging::GetCursorPos};
+    let mut at = POINT::default();
+    if unsafe { GetCursorPos(&mut at) }.is_err() {
+        return false;
+    }
+    let aside = movement((at.x + 1, at.y)).or_else(|_| movement((at.x - 1, at.y)));
+    let (Ok(aside), Ok(back)) = (aside, movement((at.x, at.y))) else {
+        return false;
+    };
+    let items = [aside, back, key(0xe8, 0, 2)];
+    let size = size_of::<Input>() as i32;
+    unsafe { SendInput(items.len() as u32, items.as_ptr(), size) == items.len() as u32 }
+}
+/// A null movement: it changes nothing and reaches no application.
+pub(crate) fn claim_last_input() -> bool {
+    let item = mouse(1, 0);
+    unsafe { SendInput(1, &item, size_of::<Input>() as i32) == 1 }
+}
 fn movement(p: (i32, i32)) -> Result<Input> {
     unsafe {
         let (l, t, w, h) = (
@@ -199,26 +220,65 @@ impl Session {
             }
         }
     }
-    fn send(&mut self, items: &[Input], p: Option<(i32, i32)>) -> Result<()> {
-        self.check(p)?;
-        let n = unsafe {
-            SendInput(
-                items.len() as u32,
-                items.as_ptr(),
-                size_of::<Input>() as i32,
-            )
-        };
-        for i in &items[..n as usize] {
-            self.record(*i)
-        }
-        self.sent += n;
-        if n as usize != items.len() {
-            return Err(Error::new(
-                "INPUT_BLOCKED",
-                "Windows rechazó parte de la entrada.",
-            ));
+    /// Somebody may be holding a mouse button elsewhere: let them finish.
+    fn wait_for_buttons(&self) -> Result<()> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while self.mouse_guard
+            && self.held.is_empty()
+            && [1, 2, 4, 5, 6]
+                .iter()
+                .any(|vk| unsafe { GetAsyncKeyState(*vk) } < 0)
+            && std::time::Instant::now() < deadline
+        {
+            crate::operation::sleep(Duration::from_millis(10))?;
         }
         Ok(())
+    }
+    fn send(&mut self, items: &[Input], p: Option<(i32, i32)>) -> Result<()> {
+        // Clicks and wheel events, which only count at the verified point.
+        let aimed = items
+            .iter()
+            .filter(|i| i.kind == 0 && unsafe { i.data.mouse.flags } & 0x18aa != 0)
+            .count() as u64;
+        let moves = items
+            .first()
+            .is_some_and(|i| i.kind == 0 && unsafe { i.data.mouse.flags } & 1 != 0);
+        let mut attempts = 0;
+        loop {
+            self.wait_for_buttons()?;
+            self.check(p)?;
+            let discarded = crate::user_input::discarded();
+            let n = unsafe {
+                SendInput(
+                    items.len() as u32,
+                    items.as_ptr(),
+                    size_of::<Input>() as i32,
+                )
+            };
+            for i in &items[..n as usize] {
+                self.record(*i)
+            }
+            self.sent += n;
+            if n as usize != items.len() {
+                return Err(Error::new(
+                    "INPUT_BLOCKED",
+                    "Windows rechazó parte de la entrada.",
+                ));
+            }
+            let missed = crate::user_input::discarded() - discarded;
+            if missed == 0 {
+                return Ok(());
+            }
+            // Nothing of this batch reached the application: aim again.
+            attempts += 1;
+            if missed < aimed || !moves || attempts == 5 {
+                return Err(Error::new(
+                    "POINTER_CHANGED",
+                    "El puntero se apartó del punto verificado.",
+                )
+                .context(json!({"action_started":missed < aimed})));
+            }
+        }
     }
     fn cleanup(&mut self) -> Result<()> {
         let items: Vec<_> = self.held.iter().rev().map(|a| a.4).collect();
@@ -378,7 +438,8 @@ pub fn task_switcher_input(hwnd: Handle, action: TaskSwitcherAction) -> Result<(
                     )
                 })?;
                 if actual.x.abs_diff(x) <= 1 && actual.y.abs_diff(y) <= 1 {
-                    break session.send(&[mouse(2, 0), mouse(4, 0)], Some((actual.x, actual.y)));
+                    break session
+                        .send(&[movement((x, y))?, mouse(2, 0), mouse(4, 0)], Some((x, y)));
                 }
                 if std::time::Instant::now() >= deadline {
                     break Err(Error::new(
@@ -406,6 +467,9 @@ pub fn perform(hwnd: Handle, method: &str, p: &Value, points: &[(i32, i32)]) -> 
         require_menu: p["require_menu"] == true,
     };
     let result = (|| {
+        s.wait_for_buttons()?;
+        // A click elsewhere would move the focus, or the pointer, half way.
+        let _pointer = crate::user_input::hold_pointer();
         s.check(None)?;
         match method {
             "type_text" => {
@@ -488,13 +552,15 @@ pub fn perform(hwnd: Handle, method: &str, p: &Value, points: &[(i32, i32)]) -> 
                         "El desplazamiento debe ser distinto de cero.",
                     ));
                 }
-                s.send(&[movement(points[0])?], Some(points[0]))?;
+                // One batch: somebody may be moving the pointer meanwhile.
+                let mut items = vec![movement(points[0])?];
                 if sy != 0 {
-                    s.send(&[mouse(0x800, sy as u32)], Some(points[0]))?;
+                    items.push(mouse(0x800, sy as u32));
                 }
                 if sx != 0 {
-                    s.send(&[mouse(0x1000, sx as u32)], Some(points[0]))?;
+                    items.push(mouse(0x1000, sx as u32));
                 }
+                s.send(&items, Some(points[0]))?;
             }
             "drag" => {
                 use windows::Win32::{Foundation::POINT, UI::WindowsAndMessaging::GetCursorPos};
